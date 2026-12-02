@@ -203,14 +203,14 @@ export const UsageModal = () => {
           </text>
         </box>
 
-        <box flexDirection="column" paddingX={1} paddingY={1} gap={1}>
+        <box flexDirection="column" paddingX={1} paddingY={0} gap={1}>
           <box flexDirection="column">
             <text attributes={TextAttributes.BOLD} fg={t.inkStrong}>
               Account & Usage Overview
             </text>
           </box>
 
-          <box flexDirection="column" gap={1}>
+          <box flexDirection="column">
             <box flexDirection="column">
               <text fg={t.inkMuted}>Signed in as</text>
               <text fg={t.accentGreen}>
@@ -223,10 +223,12 @@ export const UsageModal = () => {
               </text>
             </box>
             {snapshot ? (
-              <box flexDirection="column" gap={0}>
-                <text fg={t.inkMuted}>Current plan</text>
-                <text fg={t.accentBlue}>{formatPlanName(snapshot.plan)} plan</text>
-                <text fg={t.inkMuted}>{formatPlanPrice(snapshot.plan)}</text>
+              <box flexDirection="column">
+                <text>
+                  <span fg={t.inkMuted}>Plan: </span>
+                  <span fg={t.accentBlue}>{formatPlanName(snapshot.plan)}</span>
+                  <span fg={t.inkMuted}> · {formatPlanPrice(snapshot.plan)}</span>
+                </text>
                 <text fg={t.inkMuted}>{formatReset(snapshot)}</text>
               </box>
             ) : null}
@@ -281,7 +283,7 @@ export const UsageModal = () => {
               Your token usage
             </text>
             {tokenUsage ? (
-              <box flexDirection="column" marginTop={1} gap={1}>
+              <box flexDirection="column">
                 <TokenUsageRow
                   label="Lifetime"
                   bucket={tokenUsage.lifetime}
@@ -308,9 +310,7 @@ export const UsageModal = () => {
                 />
               </box>
             ) : (
-              <box marginTop={1}>
-                <text fg={t.inkMuted}>No usage recorded for this folder yet.</text>
-              </box>
+              <text fg={t.inkMuted}>No usage recorded for this folder yet.</text>
             )}
           </box>
         </box>
