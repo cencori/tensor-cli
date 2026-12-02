@@ -1,0 +1,44 @@
+# dependencies (bun install)
+node_modules
+
+# output
+out
+dist
+*.tgz
+
+# code coverage
+coverage
+*.lcov
+
+# logs
+logs
+*.log
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# dotenv environment variable files
+.env
+.env.development.local
+.env.test.local
+.env.production.local
+.env.local
+REPO_MAP.*
+
+commit.diff
+
+# caches
+.eslintcache
+.cache
+*.tsbuildinfo
+
+# IntelliJ based IDEs
+.idea
+
+# Finder (MacOS) folder config
+.DS_Store
+
+# Runtime state, not source. ACTIVE_AGENT.json is rewritten by the model picker
+# on every selection and REPO_MAP.json by updatePathData on every turn, both as
+# minified JSON that fails `biome check`. Tracking them meant a model switch
+# dirtied the tree and broke the gate. Each is regenerated when absent.
+ACTIVE_AGENT.json
+REPO_MAP.json

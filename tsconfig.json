@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    // Environment setup & latest features
+    "lib": ["ESNext"],
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleDetection": "force",
+    "jsx": "react-jsx",
+    "jsxImportSource": "@opentui/react",
+    "allowJs": true,
+
+    // Bundler mode
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    // Keep a build-info file so the completion gate's repeated `tsc --noEmit`
+    // runs only re-check files affected by the latest edits. The path lives
+    // under node_modules so it never shows up as an untracked workspace file.
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/tensor/tsconfig.tsbuildinfo",
+
+    // Best practices
+    "strict": true,
+    "skipLibCheck": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+
+    // Some stricter flags (disabled by default)
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "noPropertyAccessFromIndexSignature": false
+  },
+  // `dist/` contains bundled build output (two files, ~925k lines of JS). With
+  // `allowJs` and no `include`, TypeScript used to typecheck those bundles on
+  // every completion-gate run, which dominated the check (~143s). They are not
+  // imported by source, so exclude them from the program.
+  "exclude": ["node_modules", "dist"]
+}

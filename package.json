@@ -1,0 +1,57 @@
+{
+  "name": "tensor-cli",
+  "version": "0.5.0",
+  "type": "module",
+  "bin": {
+    "tensor": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "bun": ">=1.0.0"
+  },
+  "scripts": {
+    "start": "bun run --watch src/index.tsx",
+    "dev:cli": "bun run src/cli.ts",
+    "build": "bun run ./build.ts",
+    "prepublishOnly": "bun run build",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "eval": "bun run eval/runner.ts",
+    "eval:validate": "bun run eval/runner.ts --validate",
+    "eval:self-test": "bun run eval/runner.ts --self-test",
+    "token-budget": "bun run scripts/token-budget.ts"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^1.8.0",
+    "@firecrawl/anydoc": "^0.2.4",
+    "@google/genai": "^2.22.0",
+    "@huggingface/transformers": "^4.3.1",
+    "@lancedb/lancedb": "^0.40.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@opentui/core": "^0.5.1",
+    "@opentui/keymap": "^0.5.1",
+    "@opentui/react": "^0.5.1",
+    "axios": "^1.20.0",
+    "cencori": "^1.6.1",
+    "clipboardy": "^5.3.2",
+    "dotenv": "^18.0.2",
+    "firecrawl": "^4.46.0",
+    "gpt-tokenizer": "^4.0.0",
+    "groq-sdk": "^1.6.0",
+    "opentui-spinner": "^0.0.7",
+    "playwright-core": "^1.65.0",
+    "react": "^19.2.8",
+    "react-icons": "^5.7.0",
+    "react-router": "^8.3.0",
+    "sharp": "^0.35.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.14",
+    "@types/react": "^19.3.0"
+  }
+}
