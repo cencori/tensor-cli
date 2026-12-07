@@ -23,7 +23,27 @@ import {
   normalizeStoredSessions,
   type StoredSessionRecord,
 } from "./session-store";
+import { canCloseParentSession, canCreateChildSession, nextWaitingSessionId } from "./session-attention";
 import { useToast } from "./ToastProvider";
+import { setPermissionPendingListener } from "./PermissionProvider";
+import { killChildSessionProcess, registerSessionFanoutApi, setActiveFanoutSession } from "./session-fanout";
+
+export type SessionState =
+  | "running"
+  | "waiting_for_approval"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "idle";
+
+export type SessionWorktree = {
+  path: string;
+  branch: string;
+};
+
+export type SessionPendingApproval = {
+  summary: string;
+};
 
 export type Session = {
   id: string;
@@ -31,6 +51,11 @@ export type Session = {
   createdAt: number;
   updatedAt: number;
   modelId?: string;
+  parentId?: string;
+  worktree?: SessionWorktree;
+  state?: SessionState;
+  pendingApproval?: SessionPendingApproval;
+  sidebarOpen?: boolean;
 };
 
 type StoredSession = StoredSessionRecord;
@@ -38,15 +63,25 @@ type StoredSession = StoredSessionRecord;
 export type SessionContextValue = {
   sessions: Session[];
   currentSessionId: string | null;
+  /** Session whose transcript is currently shown (may be a child session). */
+  focusedSessionId: string | null;
   isOpen: boolean;
   togglePicker: () => void;
   selectSession: (id: string) => Promise<void>;
+  /** Open a child session in the main view without changing the parent tab. */
+  openChildSession: (id: string) => Promise<void>;
+  /** Return focus to the active parent tab session. */
+  backToParentSession: () => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   /** Start a fresh empty session and return to the home screen. */
   newSession: () => Promise<void>;
   /** Delete a session and, if it was active, open the nearest remaining tab. */
   closeSession: (id: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
+  createChildSession: (input: { parentId: string; title: string; worktree: { path: string; branch: string }; modelId?: string }) => Promise<Session>;
+  updateSessionState: (id: string, patch: Partial<Pick<Session, "state" | "pendingApproval" | "title" | "worktree" | "sidebarOpen">>) => Promise<void>;
+  jumpToNextWaiting: () => Promise<void>;
+  dismissSession: (id: string) => Promise<void>;
 };
 
 /** Streaming writes a bot message many times a second; coalesce them. */
@@ -104,17 +139,21 @@ const generateTitle = async (messages: MessageType[], modelId: string): Promise<
   return cleanTitle(response) || null;
 };
 
+const toSession = (session: StoredSession): Session => ({
+  id: session.id,
+  title: session.title,
+  createdAt: session.createdAt,
+  updatedAt: session.updatedAt,
+  ...(session.modelId ? { modelId: session.modelId } : {}),
+  ...(session.parentId ? { parentId: session.parentId } : {}),
+  ...(session.worktree ? { worktree: session.worktree } : {}),
+  ...(session.state ? { state: session.state } : {}),
+  ...(session.pendingApproval ? { pendingApproval: session.pendingApproval } : {}),
+});
+
 const loadSessions = async (): Promise<Session[]> => {
   const stored = await readStore();
-  return stored
-    .map((session) => ({
-      id: session.id,
-      title: session.title,
-      createdAt: session.createdAt,
-      updatedAt: session.updatedAt,
-      ...(session.modelId ? { modelId: session.modelId } : {}),
-    }))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  return stored.map(toSession).sort((a, b) => b.updatedAt - a.updatedAt);
 };
 
 const readSession = async (id: string): Promise<StoredSession | null> =>
@@ -277,6 +316,7 @@ export const SessionPicker = () => {
 
 const SessionProvider = ({ children }: { children: React.ReactNode }) => {
   const navigate = useNavigate();
+  const toast = useToast();
   const {
     sessionMessages,
     setSessionMessages,
@@ -286,6 +326,10 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     clearUndoHistory,
     captureTokenSnapshot,
     restoreTokenSnapshot,
+    captureToolDiffs,
+    restoreToolDiffs,
+    captureCompactionMeta,
+    restoreCompactionMeta,
     isPlanMode,
     setIsPlanMode,
     ensureSessionRuntime,
@@ -296,13 +340,17 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     getSessionRuntime,
     setSessionMeta,
     registerBackgroundPersist,
+    runningSessionIds,
   } = useModels() as ModelContextValue;
 
   const [sessions, setSessions] = useState<Session[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
   const [isOpen, setIsOpen] = useState<boolean>(false);
 
   const currentSessionIdRef = useRef<string | null>(null);
+  const focusedSessionIdRef = useRef<string | null>(null);
+  const pendingCloseParentRef = useRef<{ id: string; at: number } | null>(null);
   const messagesRef = useRef<MessageType[]>([]);
   const titleRef = useRef<string>("");
   const createdAtRef = useRef<number>(0);
@@ -347,22 +395,31 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
         .then(async () => {
           if (epoch !== epochRef.current || currentSessionIdRef.current !== id) return;
 
+          const store = await readStore();
+          const index = store.findIndex((session) => session.id === id);
+          const existing = index === -1 ? undefined : store[index];
+
           const payload: StoredSession = {
             id,
             title: titleRef.current || "New session",
             createdAt: createdAtRef.current || Date.now(),
             updatedAt: Date.now(),
-            messages: capStoredMessages(messagesRef.current),
+            messages: capStoredMessages(messagesRef.current.filter((m) => !m.hidden)),
             // Captured while this session is still active, so resuming restores
             // its context meter and plan/build mode instead of the previous
             // session's values.
             tokenSnapshot: captureTokenSnapshot(),
+            toolDiffs: captureToolDiffs(),
+            compaction: captureCompactionMeta?.() ?? undefined,
             mode: planModeRef.current ? "plan" : "build",
             modelId: activeModelRef.current?.id,
+            ...(existing?.parentId ? { parentId: existing.parentId } : {}),
+            ...(existing?.worktree ? { worktree: existing.worktree } : {}),
+            ...(existing?.state ? { state: existing.state } : {}),
+            ...(existing?.pendingApproval ? { pendingApproval: existing.pendingApproval } : {}),
+            ...(existing?.sidebarOpen !== undefined ? { sidebarOpen: existing.sidebarOpen } : {}),
           };
 
-          const store = await readStore();
-          const index = store.findIndex((session) => session.id === id);
           if (index === -1) {
             // New session: enforce the per-repo cap by dropping the oldest one.
             store.unshift(payload);
@@ -375,7 +432,7 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
 
       return writeChainRef.current;
     },
-    [captureTokenSnapshot],
+    [captureTokenSnapshot, captureToolDiffs, captureCompactionMeta],
   );
 
   const removeStoredSession = useCallback((id: string) => {
@@ -390,7 +447,7 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
   }, []);
 
   const scheduleSave = useCallback(() => {
-    const id = currentSessionIdRef.current;
+    const id = focusedSessionIdRef.current ?? currentSessionIdRef.current;
     if (!id) return;
 
     cancelPendingSave();
@@ -457,7 +514,7 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
   const selectSession = useCallback(
     async (id: string) => {
       setIsOpen(false);
-      if (id === currentSessionIdRef.current) return;
+      if (id === currentSessionIdRef.current && focusedSessionIdRef.current === id) return;
 
       // Leaving a session keeps it: flush its latest transcript, don't delete it.
       const previousId = currentSessionIdRef.current;
@@ -466,9 +523,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
         // must run before the epoch bump, since persist() bails on a stale epoch
         await persist(previousId, epochRef.current).catch(() => { });
       }
-      // The ACP chat belonged to the session being left. Delete it now so the
-      // next session starts a fresh vendor chat instead of continuing this one.
-      void orchestrator.endAcpChats();
+      // Do not end ACP chats globally here: other sessions may still be running.
+      // ACP chats are cleaned up per-runtime when a session is deleted.
       epochRef.current += 1;
       await writeChainRef.current.catch(() => { });
 
@@ -512,6 +568,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
         // next turn can overwrite them. Legacy sessions without a snapshot reset
         // to zero; without a saved mode the current mode is kept.
         restoreTokenSnapshot(stored.tokenSnapshot ?? null);
+        restoreToolDiffs((stored as any).toolDiffs ?? null);
+        restoreCompactionMeta?.((stored as any).compaction ?? null);
         if (stored.mode) setIsPlanMode(stored.mode === "plan");
         clearUndoHistory();
         // activateSessionRuntime already triggered one hydration effect; consume
@@ -525,6 +583,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       createdAtRef.current = stored.createdAt;
       messagesRef.current = hasLiveState ? (runtime?.messages ?? stored.messages) : stored.messages;
       setCurrentSessionId(id);
+      setFocusedSessionId(id);
+      focusedSessionIdRef.current = id;
       setSessions((prev) =>
         prev.map((session) =>
           session.id === id
@@ -551,6 +611,95 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       setSessionMessages,
     ],
   );
+  const openChildSession = useCallback(
+    async (id: string) => {
+      setIsOpen(false);
+      if (id === focusedSessionIdRef.current) return;
+      const stored = await readSession(id);
+      if (!stored) return;
+      const previousId = currentSessionIdRef.current;
+      cancelPendingSave();
+      if (previousId) await persist(previousId, epochRef.current).catch(() => {});
+      epochRef.current += 1;
+      await writeChainRef.current.catch(() => {});
+      hydratingRef.current = true;
+      ensureSessionRuntime(id);
+      activateSessionRuntime(id);
+      const runtime = getSessionRuntime(id);
+      const hasLiveState = Boolean(runtime && (runtime.messages.length > 0 || runtime.respLoading));
+      if (!hasLiveState) {
+        if (stored.modelId) {
+          const storedModel = models.find((m) => m.id === stored.modelId);
+          if (storedModel) setActiveModel(storedModel);
+          else setSessionDesiredModelId(id, stored.modelId);
+        }
+        restoreTokenSnapshot(stored.tokenSnapshot ?? null);
+        restoreToolDiffs((stored as any).toolDiffs ?? null);
+        restoreCompactionMeta?.((stored as any).compaction ?? null);
+        if (stored.mode) setIsPlanMode(stored.mode === "plan");
+        clearUndoHistory();
+        hydratingRef.current = true;
+        setSessionMessages(stored.messages);
+      }
+      // Keep parent tab (currentSessionId) unchanged; only focus child.
+      focusedSessionIdRef.current = id;
+      setFocusedSessionId(id);
+      messagesRef.current = hasLiveState ? (runtime?.messages ?? stored.messages) : stored.messages;
+      navigate("/new-session", { replace: true, state: null });
+    },
+    [activateSessionRuntime, cancelPendingSave, clearUndoHistory, ensureSessionRuntime, getSessionRuntime, models, navigate, persist, restoreCompactionMeta, restoreTokenSnapshot, restoreToolDiffs, setActiveModel, setIsPlanMode, setSessionDesiredModelId, setSessionMessages]
+  );
+
+  const backToParentSession = useCallback(async () => {
+    const parentId = currentSessionIdRef.current;
+    if (!parentId) return;
+    const childId = focusedSessionIdRef.current;
+    if (!childId || childId === parentId) return;
+    setIsOpen(false);
+    cancelPendingSave();
+    // Persist child transcript before leaving it.
+    await persist(childId, epochRef.current).catch(() => { });
+    epochRef.current += 1;
+    await writeChainRef.current.catch(() => { });
+
+    const stored = await readSession(parentId);
+    if (!stored) return;
+
+    hydratingRef.current = true;
+    ensureSessionRuntime(parentId);
+    activateSessionRuntime(parentId);
+    const runtime = getSessionRuntime(parentId);
+    const hasLiveState = Boolean(runtime && (runtime.messages.length > 0 || runtime.respLoading));
+
+    if (!hasLiveState) {
+      if (stored.modelId) {
+        const storedModel = models.find((m) => m.id === stored.modelId);
+        if (storedModel) setActiveModel(storedModel);
+        else setSessionDesiredModelId(parentId, stored.modelId);
+      }
+      restoreTokenSnapshot(stored.tokenSnapshot ?? null);
+      restoreToolDiffs((stored as any).toolDiffs ?? null);
+      restoreCompactionMeta?.((stored as any).compaction ?? null);
+      if (stored.mode) setIsPlanMode(stored.mode === "plan");
+      clearUndoHistory();
+      hydratingRef.current = true;
+      setSessionMessages(stored.messages);
+    } else {
+      // Live runtime: show its messages.
+      hydratingRef.current = true;
+      setSessionMessages(runtime?.messages ?? stored.messages);
+    }
+
+    currentSessionIdRef.current = parentId;
+    titleRef.current = stored.title;
+    createdAtRef.current = stored.createdAt;
+    messagesRef.current = hasLiveState ? (runtime?.messages ?? stored.messages) : stored.messages;
+    setCurrentSessionId(parentId);
+    setFocusedSessionId(parentId);
+    focusedSessionIdRef.current = parentId;
+    navigate("/new-session", { replace: true, state: null });
+  }, [activateSessionRuntime, cancelPendingSave, clearUndoHistory, ensureSessionRuntime, getSessionRuntime, models, navigate, persist, restoreCompactionMeta, restoreTokenSnapshot, restoreToolDiffs, setActiveModel, setIsPlanMode, setSessionDesiredModelId, setSessionMessages]);
+
   const deleteSession = useCallback(
     async (id: string) => {
       if (id === currentSessionIdRef.current) {
@@ -560,16 +709,17 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
         currentSessionIdRef.current = null;
         titleRef.current = "";
         createdAtRef.current = 0;
+        messagesRef.current = [];
         setCurrentSessionId(null);
         clearUndoHistory();
-        // Deleting the active session also deletes the vendor chat it created.
-        void orchestrator.endAcpChats();
+        // Per-runtime ACP cleanup happens in deleteSessionRuntime().
         // Its counters belong to the deleted transcript; do not leak them into
         // the next session started from this window.
         restoreTokenSnapshot(null);
       }
 
       if (emptySessionRef.current === id) emptySessionRef.current = null;
+      await killChildSessionProcess(id);
       deleteSessionRuntime(id);
       await removeStoredSession(id).catch(() => { });
       setSessions((prev) => prev.filter((session) => session.id !== id));
@@ -602,8 +752,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       // Flush the transcript before detaching from it.
       await persist(previousId, epochRef.current).catch(() => { });
     }
-    // The vendor ACP chat belonged to the session being left.
-    void orchestrator.endAcpChats();
+    // Do not end ACP chats globally here: other sessions may still be running.
+    // ACP chats are cleaned up per-runtime when a session is deleted.
     epochRef.current += 1;
     await writeChainRef.current.catch(() => { });
 
@@ -615,16 +765,19 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     // activateSessionRuntime hydrated the fresh runtime's empty messages; consume
     // this explicit reset too so the sessionMessages effect ignores it.
     hydratingRef.current = true;
-    setSessionMessages([]);
+    const hiddenSeed: MessageType = { id: 0, type: "notice", msg: "", hidden: true };
+    setSessionMessages([hiddenSeed]);
     restoreTokenSnapshot(null);
     clearUndoHistory();
 
     currentSessionIdRef.current = id;
     titleRef.current = "New session";
     createdAtRef.current = createdAt;
-    messagesRef.current = [];
+    messagesRef.current = [hiddenSeed];
     emptySessionRef.current = id;
     setCurrentSessionId(id);
+    setFocusedSessionId(id);
+    focusedSessionIdRef.current = id;
     setSessions((prev) =>
       capStoredSessions([{ id, title: "New session", createdAt, updatedAt: createdAt }, ...prev]),
     );
@@ -647,21 +800,72 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
    */
   const closeSession = useCallback(
     async (id: string) => {
-      const wasActive = id === currentSessionIdRef.current;
-      const remaining = sessions.filter((session) => session.id !== id);
-      await deleteSession(id);
-      if (!wasActive) return;
-
-      const next = remaining[0];
-      if (next) {
-        await selectSession(next.id);
+      const children = sessions.filter((session) => session.parentId === id);
+      const closeCheck = canCloseParentSession(sessions as any, id, runningSessionIds ?? []);
+      if (!closeCheck.ok) {
+        toast?.show(closeCheck.reason, "error");
         return;
       }
-      restoreTokenSnapshot(null);
+      if (children.length > 0) {
+        const pending = pendingCloseParentRef.current;
+        const now = Date.now();
+        if (!pending || pending.id !== id || now - pending.at > 5000) {
+          pendingCloseParentRef.current = { id, at: now };
+          toast?.show(`Close parent and ${children.length} child session${children.length === 1 ? "" : "s"}? Click close again to confirm.`, "notification");
+          return;
+        }
+        pendingCloseParentRef.current = null;
+      }
+      // Close children first (persisted records + runtimes).
+      for (const child of children) {
+        await deleteSession(child.id);
+      }
+
+      const wasActive = id === currentSessionIdRef.current || focusedSessionIdRef.current === id;
+      const remaining = sessions.filter((session) => session.id !== id && session.parentId !== id && !session.parentId);
+      const next = wasActive ? remaining[0] ?? null : null;
+
+      // Clear active transcript immediately so deleted content doesn't linger.
+      if (wasActive) {
+        hydratingRef.current = true;
+        setSessionMessages([]);
+        restoreTokenSnapshot(null);
+        clearUndoHistory();
+      }
+
+      await deleteSession(id);
+
+      if (!wasActive) return;
+
+      if (next) {
+        try {
+          await selectSession(next.id);
+          return;
+        } catch {
+          // Fall through to a clean empty session.
+        }
+      }
+      currentSessionIdRef.current = null;
+      titleRef.current = "";
+      createdAtRef.current = 0;
+      setCurrentSessionId(null);
+      setFocusedSessionId(null);
+      focusedSessionIdRef.current = null;
+      emptySessionRef.current = null;
       setSessionMessages([]);
       navigate("/new-session", { replace: true, state: null });
     },
-    [deleteSession, navigate, restoreTokenSnapshot, selectSession, sessions, setSessionMessages],
+    [
+      clearUndoHistory,
+      deleteSession,
+      navigate,
+      restoreTokenSnapshot,
+      runningSessionIds,
+      selectSession,
+      sessions,
+      setSessionMessages,
+      toast,
+    ],
   );
 
   // Persist the live transcript. Empty messages mean the user left the session
@@ -669,15 +873,20 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
   // next message starts a fresh one instead of overwriting the old transcript.
   useEffect(() => {
     messagesRef.current = sessionMessages;
+    const visibleMessages = sessionMessages.filter((m) => !m.hidden);
+    const tabId = currentSessionIdRef.current;
+    const focusedId = focusedSessionIdRef.current;
+    const viewingChild = Boolean(focusedId && tabId && focusedId !== tabId);
+    const persistId = viewingChild ? focusedId : tabId;
 
     if (hydratingRef.current) {
       hydratingRef.current = false;
       return;
     }
 
-    if (sessionMessages.length === 0) {
+    if (visibleMessages.length === 0) {
       cancelPendingSave();
-      const id = currentSessionIdRef.current;
+      const id = persistId;
       if (id !== null) {
         // Keep an eagerly-created empty tab alive; detach only when the user
         // explicitly cleared/navigated away from a session that had messages.
@@ -685,23 +894,26 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
           void persist(id, epochRef.current);
           return;
         }
-        epochRef.current += 1;
-        currentSessionIdRef.current = null;
-        titleRef.current = "";
-        createdAtRef.current = 0;
-        setCurrentSessionId(null);
-        // Leaving the transcript ends the session: remove its vendor ACP chat.
-        void orchestrator.endAcpChats();
+        // Don't detach the parent tab while viewing an empty child session.
+        if (!viewingChild) {
+          epochRef.current += 1;
+          currentSessionIdRef.current = null;
+          focusedSessionIdRef.current = null;
+          titleRef.current = "";
+          createdAtRef.current = 0;
+          setCurrentSessionId(null);
+          setFocusedSessionId(null);
+        }
       }
       return;
     }
 
-    if (!currentSessionIdRef.current) {
-      startSession(sessionMessages);
+    if (!persistId) {
+      startSession(visibleMessages);
       return;
     }
 
-    const id = currentSessionIdRef.current;
+    const id = persistId;
     const wasEmpty = emptySessionRef.current === id;
     if (wasEmpty) {
       emptySessionRef.current = null;
@@ -710,11 +922,11 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
 
     if (id && titleRef.current === "New session" && titleRequestedSessionRef.current !== id) {
       const modelId = activeModelRef.current?.id;
-      const firstUser = sessionMessages.find((m) => m.type === "user" && m.msg.trim());
+      const firstUser = visibleMessages.find((m) => m.type === "user" && m.msg.trim());
       if (modelId && firstUser) {
         titleRequestedSessionRef.current = id;
         const epoch = epochRef.current;
-        void generateTitle(sessionMessages, modelId)
+        void generateTitle(visibleMessages, modelId)
           .then((generated) => {
             if (!generated) return;
             if (epoch !== epochRef.current || currentSessionIdRef.current !== id) return;
@@ -799,28 +1011,158 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     };
   }, [persist]);
 
+  const updateSessionState = useCallback(async (id: string, patch: Partial<Pick<Session, "state" | "pendingApproval" | "title" | "worktree" | "sidebarOpen">>) => {
+    const before = (await readStore()).find((s) => s.id === id);
+    const wasWaiting = before?.state === "waiting_for_approval" || Boolean(before?.pendingApproval?.summary);
+    await (writeChainRef.current = writeChainRef.current.catch(() => {}).then(async () => {
+      const store = await readStore();
+      const index = store.findIndex((s) => s.id === id);
+      if (index === -1) return;
+      const prev = store[index]!;
+      const next: StoredSession = { ...prev, ...patch, updatedAt: Date.now() };
+      if (patch.pendingApproval === undefined && patch.state && patch.state !== "waiting_for_approval") {
+        delete (next as any).pendingApproval;
+      }
+      store[index] = next;
+      await writeStore(store);
+    }));
+    await refreshSessions();
+    const isWaiting = patch.state === "waiting_for_approval" || Boolean(patch.pendingApproval?.summary);
+    const focused = focusedSessionIdRef.current;
+    if (isWaiting && !wasWaiting && id !== focused) {
+      try { process.stdout.write("\x07"); } catch {}
+      try {
+        const title = `Tensor: approval needed (${id.slice(0, 6)})`;
+        process.stdout.write(`\x1b]2;${title}\x07`);
+      } catch {}
+    }
+    if (!isWaiting && wasWaiting) {
+      try { process.stdout.write(`\x1b]2;Tensor\x07`); } catch {}
+    }
+  }, [refreshSessions]);
+
+  const createChildSession = useCallback(async (input: { parentId: string; title: string; worktree: { path: string; branch: string }; modelId?: string }) => {
+    const store = await readStore();
+    const sessionsNow = store.map(toSession);
+    const depthCheck = canCreateChildSession(sessionsNow as any, input.parentId);
+    if (!depthCheck.ok) throw new Error(depthCheck.reason);
+    const worktreePath = path.resolve(input.worktree.path);
+    const conflict = store.find((s) => s.worktree?.path && path.resolve(s.worktree.path) === worktreePath && s.state !== "completed" && s.state !== "failed" && s.state !== "stopped");
+    if (conflict) throw new Error(`Worktree is already bound to session "${conflict.title}" (${conflict.id}).`);
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    const record: StoredSession = {
+      id,
+      title: input.title,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+      parentId: input.parentId,
+      worktree: { path: worktreePath, branch: input.worktree.branch },
+      state: "idle",
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+    };
+    store.unshift(record);
+    await writeStore(capStoredSessions(store));
+    await refreshSessions();
+    ensureSessionRuntime(id);
+    return toSession(record);
+  }, [ensureSessionRuntime, refreshSessions]);
+
+  const dismissSession = useCallback(async (id: string) => {
+    await closeSession(id);
+  }, [closeSession]);
+
+  const jumpToNextWaiting = useCallback(async () => {
+    const orderedIds = sessions.filter((s) => !s.parentId).map((s) => s.id);
+    // include children ids after parent for scanning
+    const scan: string[] = [];
+    for (const p of sessions.filter((s) => !s.parentId)) {
+      scan.push(p.id);
+      for (const c of sessions.filter((s) => s.parentId === p.id)) scan.push(c.id);
+    }
+    const target = nextWaitingSessionId(sessions as any, scan, focusedSessionIdRef.current);
+    if (!target) return;
+    const targetSession = sessions.find((s) => s.id === target);
+    if (!targetSession) return;
+    if (targetSession.parentId) {
+      // focus parent tab if needed, then open child
+      if (currentSessionIdRef.current !== targetSession.parentId) {
+        await selectSession(targetSession.parentId);
+      }
+      await openChildSession(target);
+    } else {
+      await selectSession(target);
+    }
+  }, [sessions, selectSession, openChildSession]);
+
+  useEffect(() => {
+    setPermissionPendingListener((pending) => {
+      const id = focusedSessionIdRef.current;
+      if (!id) return;
+      void updateSessionState(id, pending
+        ? { state: "waiting_for_approval", pendingApproval: { summary: pending.summary } }
+        : { state: "running" });
+    });
+    return () => setPermissionPendingListener(null);
+  }, [updateSessionState]);
+
+  useEffect(() => {
+    registerSessionFanoutApi({
+      createChildSession: async (input) => {
+        const s = await createChildSession(input);
+        return { id: s.id };
+      },
+      updateSessionState: async (id, patch) => {
+        await updateSessionState(id, patch as any);
+      },
+    });
+    return () => registerSessionFanoutApi(null);
+  }, [createChildSession, updateSessionState]);
+
+  useEffect(() => {
+    const id = focusedSessionId ?? currentSessionId ?? null;
+    const sess = id ? sessions.find((s) => s.id === id) : null;
+    setActiveFanoutSession(id, Boolean((sess as any)?.parentId));
+    return () => setActiveFanoutSession(null, false);
+  }, [focusedSessionId, currentSessionId, sessions]);
+
   const value = useMemo(
     () => ({
       sessions,
       currentSessionId,
+      focusedSessionId,
       isOpen,
       togglePicker,
       selectSession,
+      openChildSession,
+      backToParentSession,
       deleteSession,
       newSession,
       closeSession,
       refreshSessions,
+      createChildSession,
+      updateSessionState,
+      jumpToNextWaiting,
+      dismissSession,
     }),
     [
       sessions,
       currentSessionId,
+      focusedSessionId,
       isOpen,
       togglePicker,
       selectSession,
+      openChildSession,
+      backToParentSession,
       deleteSession,
       newSession,
       closeSession,
       refreshSessions,
+      createChildSession,
+      updateSessionState,
+      jumpToNextWaiting,
+      dismissSession,
     ],
   );
 

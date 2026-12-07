@@ -18,33 +18,64 @@ server.registerTool(
   "lsp",
   {
     description:
-      "Use Tensor's LSP integration. Operations: symbols, definition, references, implementation, typeDefinition, hover, diagnostics, workspaceSymbol, rename, format, organizeImports. Pass 1-based line and character for symbol operations.",
+      "Use Tensor's local LSP integration (same backend as Tensor's native lsp tool). " +
+      "Operations: diagnostics, symbols, definition, references, implementation, typeDefinition, hover, workspaceSymbol, quickfix, format, organizeImports, rename. " +
+      "For symbol operations pass 1-based line/character. For workspaceSymbol pass query. For rename pass newName. " +
+      "file may be absolute or workspace-relative.",
     inputSchema: {
-      file: z.string().describe("File path, absolute or relative to workspace root."),
+      file: z.string().optional().describe("File path, absolute or relative to the workspace root."),
+      path: z.string().optional().describe("Alias for file."),
       operation: z
         .string()
         .optional()
         .describe(
-          "symbols, definition, references, implementation, typeDefinition, hover, diagnostics, workspaceSymbol, rename, format, organizeImports",
+          "diagnostics | symbols | definition | references | implementation | typeDefinition | hover | workspaceSymbol | quickfix | format | organizeImports | rename",
         ),
-      line: z.number().int().optional().describe("1-based line for symbol operations."),
-      character: z.number().int().optional().describe("1-based character for symbol operations."),
+      line: z.number().int().positive().optional().describe("1-based line for symbol operations."),
+      character: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("1-based character/column for symbol operations."),
+      query: z.string().optional().describe("Symbol query for workspaceSymbol."),
       newName: z.string().optional().describe("New name for rename."),
     },
   },
-  async ({ file, operation, line, character, newName }) => {
+  async ({ file, path: filePath, operation, line, character, query, newName }) => {
     try {
+      const targetFile = (file ?? filePath ?? "").trim();
+      if (!targetFile) {
+        return {
+          content: [{ type: "text" as const, text: "LSP error: `file` (or `path`) is required." }],
+          isError: true,
+        };
+      }
+      const op = (operation ?? "symbols").trim();
+      const opNorm = op.toLowerCase().replace(/[_-]/g, "");
+      const resolvedNewName =
+        newName?.trim() ||
+        (opNorm === "workspacesymbol" ? query?.trim() || "" : "") ||
+        null;
       const result = await runLspTool({
         root,
-        file,
-        displayPath: file,
-        operation: operation ?? "symbols",
+        file: targetFile,
+        displayPath: targetFile,
+        operation: op,
         line: line ?? null,
         character: character ?? null,
-        newName: newName ?? null,
+        newName: resolvedNewName,
         allowInstall: false,
       });
-      return { content: [{ type: "text" as const, text: String(result ?? "") }] };
+      const text = String(result ?? "");
+      const isError =
+        text.startsWith("LSP failed:") ||
+        text.startsWith("LSP unsupported:") ||
+        text.startsWith("LSP error:");
+      return {
+        content: [{ type: "text" as const, text }],
+        ...(isError ? { isError: true } : {}),
+      };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       return {

@@ -18,6 +18,7 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type React from "react";
+import { getActiveFanoutSessionId, getActiveSessionIsChild, getSessionFanoutApi, isSessionFanoutEnabled, registerKillChildSession } from "../providers/session-fanout";
 import { contextBudget } from "../agent/context/budget";
 import { describeDrift, type PromptDrift } from "../agent/context/prompt-builder";
 import { compactHeavyContext } from "../agent/context/window";
@@ -32,10 +33,12 @@ import { type LoopHost, runToolLoop } from "../agent/loop";
 import type { NativeToolDefinition } from "../agent/native/tool-schemas";
 import {
   loadPermissionConfig,
+  savePermissionRule,
   type PermissionAuditEntry,
   type PermissionDecision,
   PermissionEngine,
   type PermissionRequest,
+  type PermissionRule,
 } from "../agent/policy/permissions";
 import { BRANCH_CREATE_PATTERN } from "../agent/state";
 import { SteeringQueue } from "../agent/steering";
@@ -426,6 +429,27 @@ export class HarnessOrchestrator {
     return this.toolDiffs.get(id);
   }
 
+  public exportToolDiffs(): Record<string, FileDiff[]> {
+    const out: Record<string, FileDiff[]> = {};
+    const entries = [...this.toolDiffs.entries()].slice(-30);
+    for (const [id, diffs] of entries) out[String(id)] = diffs;
+    return out;
+  }
+
+  public restoreToolDiffs(diffs?: Record<string, FileDiff[]> | null): void {
+    if (!diffs) return;
+    for (const [id, value] of Object.entries(diffs)) {
+      const n = Number(id);
+      if (!Number.isFinite(n) || !Array.isArray(value) || value.length === 0) continue;
+      this.toolDiffs.set(n, value);
+    }
+    while (this.toolDiffs.size > 50) {
+      const oldest = this.toolDiffs.keys().next().value;
+      if (oldest === undefined) break;
+      this.toolDiffs.delete(oldest);
+    }
+  }
+
   /**
    * Open the undo group for a user turn before any provider work starts, so a
    * turn that fails before its first tool call is still removable by /undo.
@@ -514,6 +538,22 @@ export class HarnessOrchestrator {
     return this.permissionEngine?.entries() ?? [];
   }
 
+  public async grantSessionPermissionRule(rule: PermissionRule): Promise<void> {
+    this.permissionEngine ??= new PermissionEngine({ config: await loadPermissionConfig(this.localDir) });
+    this.permissionEngine.grantSessionRule(rule);
+  }
+
+  public async grantOncePermission(tool: string, detail = ""): Promise<void> {
+    this.permissionEngine ??= new PermissionEngine({ config: await loadPermissionConfig(this.localDir) });
+    this.permissionEngine.grantOnceAllow(tool, detail);
+  }
+
+  public async persistPermissionRule(rule: PermissionRule): Promise<void> {
+    await savePermissionRule(this.localDir, rule);
+    this.permissionEngine ??= new PermissionEngine({ config: await loadPermissionConfig(this.localDir) });
+    this.permissionEngine.grantSessionRule(rule);
+  }
+
   private recordToolDiff(id: number, files: FileDiff[]): void {
     if (files.length === 0) return;
     // cap stored rows so a large write can't pin megabytes
@@ -594,6 +634,7 @@ export class HarnessOrchestrator {
   private turnActive =
     false; /** Hidden sub-agents: the array of running ones, completion detection and their output. */
   public readonly subagents = new SubAgentHost();
+  private readonly fanoutRunSessionIds = new Map<string, string>();
   /** Cross-session handoff hooks, wired by ModelProvider. */
   public listOpenSessionsForAgent?: () => Array<{
     id: string;
@@ -683,6 +724,22 @@ export class HarnessOrchestrator {
       this.tokens,
     );
     this.totalUsedContext = countTokens(this.buildDecisionPrompt(false));
+    this.subagents.onReport((run) => {
+      const sid = this.fanoutRunSessionIds.get(run.id);
+      if (!sid) return;
+      const api = getSessionFanoutApi();
+      if (!api) return;
+      const st = run.status === "done" ? "completed" : run.status === "killed" ? "stopped" : run.status === "failed" ? "failed" : "idle";
+      void api.updateSessionState(sid, { state: st as any });
+      this.fanoutRunSessionIds.delete(run.id);
+    });
+    registerKillChildSession(async (sessionId) => {
+      for (const [runId, sid] of this.fanoutRunSessionIds.entries()) {
+        if (sid === sessionId) {
+          await this.subagents.kill(runId).catch(() => {});
+        }
+      }
+    });
   }
 
   // File plugin bridge: the registry hands us a handler that normalizes any
@@ -2044,9 +2101,26 @@ export class HarnessOrchestrator {
   // the map is rescanned at most once per step.
   // -------------------------------------------------------------------------
   private repoMapDirty = false;
+  private compactionRequested = false;
 
   private markRepoMapDirty(): void {
     this.repoMapDirty = true;
+  }
+
+  /** Request manual context compaction on the next agent step. */
+  public requestCompaction(): void {
+    this.compactionRequested = true;
+  }
+
+  /** Compact/summarize messages with the active model route. Used by manual /compact when idle. */
+  public async compactMessages(modelId: string, messages: ChatMessage[], maxTokens: number): Promise<string> {
+    return (await this.routedChat(modelId, messages, 0.2, maxTokens)).content;
+  }
+
+  private consumeCompactionRequest(): boolean {
+    if (!this.compactionRequested) return false;
+    this.compactionRequested = false;
+    return true;
   }
 
   /** Rescans at most once per step, and only if something may have changed. */
@@ -2499,6 +2573,13 @@ export class HarnessOrchestrator {
           `Omit "agent" and set "model" to spawn an ad-hoc sub-agent on that model. Available sub-agents: ${names}.`,
       );
     }
+    // Child sessions/sub-agents must not spawn their own child sessions/sub-agents.
+    if (getActiveSessionIsChild()) {
+      return refuse(
+        "nested fanout is not allowed",
+        `This is a child session/sub-agent. Child sessions cannot spawn child sessions or sub-agents. Do the work yourself with the normal tools.`,
+      );
+    }
     // The tool is hidden unless the user asked for delegation, but a gateway
     // can still emit it. Enforce the same rule at execution time so a model
     // cannot turn an ordinary implementation task into fresh headless chats.
@@ -2618,6 +2699,29 @@ export class HarnessOrchestrator {
     let run = started.run;
     const handoffModel = resolvedModel;
     const handoffSummary = clipText(inv.task ?? ctx.userTask, 1_200);
+    // Best-effort: register a fan-out child session record for the TUI sidebar.
+    let fanoutSessionId: string | null = null;
+    const fanoutApi = getSessionFanoutApi();
+    try {
+      const parentId = getActiveFanoutSessionId();
+      if (parentId && fanoutApi && isSessionFanoutEnabled()) {
+        const stamp = Date.now().toString(36);
+        const created = await fanoutApi.createChildSession({
+          parentId,
+          title: agentLabel || "sub-agent",
+          // Stub metadata: real fan-out worktree creation is owned by the worktree layer.
+          worktree: { path: `${this.localDir}#fanout-${stamp}`, branch: `fanout/${stamp}` },
+          modelId: handoffModel,
+        });
+        fanoutSessionId = created?.id ?? null;
+        if (fanoutSessionId) {
+          this.fanoutRunSessionIds.set(run.id, fanoutSessionId);
+          await fanoutApi.updateSessionState(fanoutSessionId, { state: "running" });
+        }
+      }
+    } catch {
+      // Fan-out UI metadata must never break delegation.
+    }
     yield {
       delta:
         `\n**Handoff → sub-agent "${agentLabel}"**` +
@@ -2697,6 +2801,13 @@ export class HarnessOrchestrator {
       : running
         ? "working in the background"
         : run.report.slice(0, 200);
+
+    try {
+      if (fanoutSessionId && fanoutApi) {
+        const st = running ? "running" : run.status === "done" ? "completed" : run.status === "killed" ? "stopped" : "failed";
+        await fanoutApi.updateSessionState(fanoutSessionId, { state: st as any });
+      }
+    } catch {}
 
     this.settleToolCall(call, failed ? "failed" : "ok", statusNote);
     yield {
@@ -2844,64 +2955,11 @@ export class HarnessOrchestrator {
       );
       const imageAttachments = mediaAttachments.filter((a) => a.kind === "image");
 
-      if (mediaAttachments.length > 0) {
-        const imageCount = imageAttachments.length;
-        const fileCount = mediaAttachments.length - imageCount;
-        const summary: string[] = [];
-        if (imageCount > 0) summary.push(`${imageCount} image${imageCount > 1 ? "s" : ""}`);
-        if (fileCount > 0) summary.push(`${fileCount} file${fileCount > 1 ? "s" : ""}`);
-        yield { delta: `+ Analyzing ${summary.join(" and ")}...\n` };
-      }
-
-      // Every image goes to the fixed vision model (VISION_MODEL_ID) through the
-      // bundled Cencori key, whatever model or provider the user selected.
-      // pump() surfaces reconnect notices while it runs. Documents/PDFs never
-      // touch this path.
-      let vision: { context: string; failed: Map<string, string> } = {
-        context: "",
-        failed: new Map(),
-      };
-      if (imageAttachments.length > 0) {
-        vision = yield* this.pump(
-          this.describeImagesWithVision(imageAttachments, taskDescription_),
-        );
-      }
-      for (const [path, reason] of vision.failed) {
-        const name = imageAttachments.find((a) => a.path === path)?.name ?? path;
-        yield {
-          delta: `- Vision failed for ${name} (${reason}); falling back to native attach\n`,
-        };
-      }
-
-      // Images the vision model described are NOT also sent natively (saves tokens, and keeps
-      // behaviour identical across models). PDFs, plus images whose description failed, go
-      // through the provider-native path. Plain text/code files are NEVER attached or
-      // dropped: they are read by the agent through the "read" tool on the user's path.
-      const fileAttachments = mediaAttachments.filter((a) => a.kind === "file");
-      const nativeAttachments = mediaAttachments.filter(
-        (a) => a.kind === "pdf" || (a.kind === "image" && vision.failed.has(a.path)),
-      );
-
-      // Normalize every remaining attachment (pdf, file, failed image) into the
-      // active provider's native content-part dialect. The handlers module owns the
-      // per-provider shape, so the orchestrator only resolves the provider and hands it bytes.
+      // Normalize attachments for the active provider/model.
       const { providerName: attachmentProvider } = await this.resolveActiveProvider(modelId);
-      const mediaProviderSupported = new Set([
-        "OPENAI",
-        "GOOGLE",
-        "ANTHROPIC",
-        "GROQ",
-        "VENICE",
-      ]).has(attachmentProvider.toUpperCase());
-
       const attachmentParts: Record<string, unknown>[] = [];
       const attachmentNotes: string[] = [];
-
-      for (const a of imageAttachments) {
-        if (!vision.failed.has(a.path)) {
-          attachmentNotes.push(`- ${a.name}: described by vision model (not sent natively)`);
-        }
-      }
+      const fileAttachments = mediaAttachments.filter((a) => a.kind === "file");
 
       // Non-image files (.html, .docx, .md, source, ...) are NEVER attached natively and
       // no read tool call is emitted for them: the orchestrator reads each one itself
@@ -2933,12 +2991,62 @@ export class HarnessOrchestrator {
         }
       }
 
-      if (mediaProviderSupported && nativeAttachments.length > 0) {
+      let imageDirectSupported = false;
+      let fileDirectSupported = false;
+      try {
+        const { providerSupportsMedia } = await import("./providers/image-file-handlers");
+        imageDirectSupported = providerSupportsMedia(attachmentProvider, "image");
+        fileDirectSupported = providerSupportsMedia(attachmentProvider, "file");
+      } catch {
+        imageDirectSupported = false;
+        fileDirectSupported = false;
+      }
+
+      const imageAttachmentsToUpload = imageDirectSupported ? imageAttachments : [];
+      const ignoredImages = imageDirectSupported ? [] : imageAttachments;
+      if (ignoredImages.length > 0) {
+        const names = ignoredImages.map((a) => a.name).join(", ");
+        yield {
+          delta: `- Ignored ${ignoredImages.length} image${ignoredImages.length > 1 ? "s" : ""} (${names}): selected model/provider (${attachmentProvider}/${modelId}) does not support direct image input.\n`,
+        };
+        for (const a of ignoredImages) {
+          attachmentNotes.push(
+            `- ${a.name}: ignored (model/provider does not support direct image input)`,
+          );
+        }
+      }
+
+      const nativeAttachments = [
+        ...imageAttachmentsToUpload,
+        ...mediaAttachments.filter((a) => a.kind === "pdf"),
+      ];
+
+      if (imageAttachmentsToUpload.length > 0) {
+        yield {
+          delta: `+ Uploading ${imageAttachmentsToUpload.length} image${imageAttachmentsToUpload.length > 1 ? "s" : ""} directly to model...\n`,
+        };
+      }
+
+      if (nativeAttachments.length > 0) {
         const { readFile } = await import("node:fs/promises");
         const { handleMedia, guessMimeTypeFromFilename, DEFAULT_IMAGE_MIME, DEFAULT_FILE_MIME } =
           await import("./providers/image-file-handlers");
 
         for (const attachment of nativeAttachments) {
+          const kind = attachment.kind === "image" ? "image" : "file";
+          const directSupported = kind === "image" ? imageDirectSupported : fileDirectSupported;
+          if (!directSupported) {
+            attachmentNotes.push(
+              `- ${attachment.name}: could not be attached (provider ${attachmentProvider} has no native ${kind} support)`,
+            );
+            if (attachment.kind === "image") {
+              yield {
+                delta: `- Ignored image ${attachment.name}: model/provider does not support direct image input.\n`,
+              };
+            }
+            continue;
+          }
+
           try {
             const buf = await readFile(attachment.path);
             // PERF: `new Uint8Array(buf)` copies the entire buffer. A Buffer is
@@ -2996,18 +3104,16 @@ export class HarnessOrchestrator {
             attachmentNotes.push(
               `- ${attachment.name}: could not be attached (${errorMessage(e)})`,
             );
+            if (attachment.kind === "image") {
+              yield {
+                delta: `- Ignored image ${attachment.name}: could not be attached (${errorMessage(e)}).\n`,
+              };
+            }
           }
-        }
-      } else if (nativeAttachments.length > 0) {
-        for (const a of nativeAttachments) {
-          attachmentNotes.push(
-            `- ${a.name}: could not be attached (provider ${attachmentProvider} has no native file support)`,
-          );
         }
       }
 
       const attachmentContext = [
-        vision.context,
         fileContextBlocks.join("\n\n"),
         attachmentNotes.length > 0 ? `Attachments:\n${attachmentNotes.join("\n")}` : "",
       ]
@@ -3439,6 +3545,7 @@ export class HarnessOrchestrator {
       routedChatStream: (m, msgs, t, max, opts) => self.routedChatStream(m, msgs, t, max, opts),
       routedChatWithTools: (m, msgs, tools, opts) => self.routedChatWithTools(m, msgs, tools, opts),
       markRepoMapDirty: () => self.markRepoMapDirty(),
+      consumeCompactionRequest: () => self.consumeCompactionRequest(),
       captureSnapshot: (filePath, displayPath) => takeFileSnapshot(filePath, displayPath),
       recordMutationDiff: (id, snap) => {
         try {

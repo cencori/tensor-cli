@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildTextToolPrompt, parseTextToolCall, proseBeforeToolCall } from "./loop";
 import { mapNativeCall } from "./native/map-call";
 import { nativeToolDefinitions } from "./native/tool-schemas";
-import { parseXmlToolCall } from "./step";
+import { parseXmlToolCall, recoverMalformedToolCall } from "./step";
 
 const dsml = [
   "<| | DSML | | calls>",
@@ -65,5 +65,67 @@ describe("text protocol recovery", () => {
     expect(proseBeforeToolCall("The project is a terminal coding agent.")).toBe(
       "The project is a terminal coding agent.",
     );
+  });
+});
+
+describe("malformed tool-call recovery", () => {
+  const toolNames = ["read", "grep", "glob", "shell", "write", "edit"];
+
+  test("recovers a leaked template token and a missing object prefix", () => {
+    const raw =
+      '<|placeholder_no_186|>glob","args":{"pattern":"{TENSOR.md,AGENTS.md,README.md}"}}';
+    expect(recoverMalformedToolCall(raw, { toolNames })).toEqual({
+      name: "glob",
+      args: { pattern: "{TENSOR.md,AGENTS.md,README.md}" },
+    });
+  });
+
+  test("recovers an OpenAI-style name/arguments object", () => {
+    expect(
+      recoverMalformedToolCall('{"name":"read","arguments":{"path":"src/a.ts"}}', {
+        toolNames,
+      }),
+    ).toEqual({ name: "read", args: { path: "src/a.ts" } });
+  });
+
+  test("a Jev-preferred tool wins over an earlier prose mention", () => {
+    const raw = 'I will read the file first.\n<|x|>glob","args":{"pattern":"*"}';
+    expect(
+      recoverMalformedToolCall(raw, { toolNames, preferredName: "glob" }),
+    ).toEqual({ name: "glob", args: { pattern: "*" } });
+  });
+
+  test("does not invent a call from prose that merely mentions a tool", () => {
+    expect(
+      recoverMalformedToolCall("I will read the file and then explain it.", { toolNames }),
+    ).toBeNull();
+  });
+
+  test("returns null when the call has no parseable arguments", () => {
+    expect(recoverMalformedToolCall('<|x|>glob","args":not-json', { toolNames })).toBeNull();
+  });
+
+  test("recovers a JSON object with name/parameters fields (Mistral-style)", () => {
+    const raw = 'I need to inspect files. {"name":"read","parameters":{"path":"README.md"}}';
+    expect(recoverMalformedToolCall(raw, { toolNames })).toEqual({
+      name: "read",
+      args: { path: "README.md" },
+    });
+  });
+
+  test("recovers a call when args are in a nested arguments key after tool name text", () => {
+    const raw = 'tool_call: glob arguments: {"pattern":"src/**/*.ts"}';
+    expect(recoverMalformedToolCall(raw, { toolNames })).toEqual({
+      name: "glob",
+      args: { pattern: "src/**/*.ts" },
+    });
+  });
+
+  test("prefers the earliest call-like tool name in mixed text", () => {
+    const raw = 'I should use grep then maybe read. grep {"pattern":"TODO","path":"src"}';
+    expect(recoverMalformedToolCall(raw, { toolNames })).toEqual({
+      name: "grep",
+      args: { pattern: "TODO", path: "src" },
+    });
   });
 });

@@ -5,6 +5,7 @@ import { createContext, useCallback, useContext, useEffect, useState } from "rea
 import { useTheme } from "../hooks/useThemeMode";
 import { getDirectoryContents, readFromFile } from "../tools/fileHandler";
 import { useToast } from "./ToastProvider";
+import { orchestrator, orchestrators } from "../tools/harness-orchestrator";
 
 export type Agent = {
   title: string;
@@ -17,6 +18,7 @@ export type SubAgentProviderContextValue = {
   setSelectedAgent: (agent: Agent | null) => void;
   isOpen: boolean;
   togglePicker: () => void;
+  deleteAgent: (agent: Agent) => Promise<void>;
 };
 
 const SubAgentProviderContext = createContext<SubAgentProviderContextValue | null>(null);
@@ -31,12 +33,11 @@ export const useAgentPicker = () => {
 
 export const AgentPicker = () => {
   const t = useTheme();
-  const { subAgents, selectedAgent, setSelectedAgent, isOpen, togglePicker } = useAgentPicker();
+  const { subAgents, selectedAgent, setSelectedAgent, isOpen, togglePicker, deleteAgent } = useAgentPicker();
   const [selectedIndex, setSelectedIndex] = useState<number>(() => {
     const idx = subAgents.findIndex((a) => a.persona_md_path === selectedAgent?.persona_md_path);
     return idx === -1 ? 0 : idx;
   });
-  const toast = useToast();
 
   if (!isOpen) return null;
 
@@ -69,14 +70,9 @@ export const AgentPicker = () => {
         {
           name: "delete",
           run() {
-            const deleteSelelct = async () => {
-              const selected = subAgents[selectedIndex];
-              if (!selected) return;
-
-              unlink(`${selected.persona_md_path}.md`);
-              toast?.show(`${selected.title} sub-agent deleted`, "success");
-            };
-            deleteSelelct();
+            const selected = subAgents[selectedIndex];
+            if (!selected) return;
+            void deleteAgent(selected);
           },
         },
 
@@ -157,10 +153,25 @@ export const SubAgentsProvider = ({ children }: { children: React.ReactNode }) =
   const [subAgents, setSubAgents] = useState<Agent[]>([]);
   const [selectedAgent, setSelectedAgent] = useState<Agent | null>(subAgents[0] || null);
   const [isOpen, setIsOpen] = useState<boolean>(false);
+  const toast = useToast();
 
   const togglePicker = useCallback(() => {
     setIsOpen((prev) => !prev);
   }, []);
+
+  const deleteAgent = useCallback(async (agent: Agent) => {
+    // End any running spawned sub-agent processes for this saved agent.
+    try { await orchestrator.subagents.killByAgentName(agent.title); } catch {}
+    try {
+      for (const o of orchestrators.values()) {
+        try { await o?.subagents?.killByAgentName?.(agent.title); } catch {}
+      }
+    } catch {}
+    try { await unlink(`${agent.persona_md_path}.md`); } catch {}
+    setSubAgents((prev) => prev.filter((a) => a.persona_md_path !== agent.persona_md_path));
+    setSelectedAgent((current) => current?.persona_md_path === agent.persona_md_path ? null : current);
+    toast?.show(`${agent.title} sub-agent deleted`, "success");
+  }, [toast]);
 
   // Watch ./agents every 5 seconds; stop when the component unmounts
   useEffect(() => {
@@ -226,6 +237,7 @@ export const SubAgentsProvider = ({ children }: { children: React.ReactNode }) =
         setSelectedAgent,
         isOpen,
         togglePicker,
+        deleteAgent,
       }}
     >
       {children}

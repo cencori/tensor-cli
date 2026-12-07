@@ -64,6 +64,7 @@ function makeCtx(args: string, events: string[] = [], posted: string[] = []): Co
     refreshModels: async () => {},
     undoLastTurn: () => ({ ok: false, message: "nothing to undo" }),
     redoLastTurn: () => ({ ok: false, message: "nothing to redo" }),
+    requestCompaction: () => ({ ok: true, message: "Compaction requested." }),
   };
 }
 

@@ -24,6 +24,7 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk";
 import { AcpSessionTracker } from "../acp/session-tracker";
+import { tensorMcpToAcpServers } from "../acp/backend";
 import {
   antigravityAcpCommand,
   toAntigravityModelId,
@@ -367,6 +368,10 @@ class AcpHost {
   private sessionModel: string | null = null;
   private sessionResponse: unknown = null;
   private persistent = false;
+  private pendingMcpNotice: string | null = null;
+  public permissionHandler:
+    | ((req: { kind?: string | null; title?: string | null; toolName?: string | null; rawInput?: unknown }) => Promise<boolean>)
+    | null = null;
 
   constructor(command: string[]) {
     this.command = command;
@@ -504,15 +509,32 @@ class AcpHost {
     const client: Client = {
       requestPermission: async (params) => {
         // Read-only tools are safe and make the backend more useful. Everything
-        // that can mutate the workspace, run code, or switch modes is refused.
+        // that can mutate the workspace, run code, or switch modes is refused by default.
         const kind = params.toolCall.kind;
         const readOnly = kind === "read" || kind === "search" || kind === "think";
-        const allow = readOnly
-          ? (params.options.find((option) => option.kind === "allow_once") ??
-            params.options.find((option) => option.kind === "allow_always"))
-          : undefined;
-        if (allow) {
-          return { outcome: { outcome: "selected", optionId: allow.optionId } };
+        const allowOption =
+          params.options.find((option) => option.kind === "allow_once") ??
+          params.options.find((option) => option.kind === "allow_always");
+        if (readOnly && allowOption) {
+          return { outcome: { outcome: "selected", optionId: allowOption.optionId } };
+        }
+        const sessionId = (params as { sessionId?: unknown }).sessionId;
+        const sink = typeof sessionId === "string" ? this.sinks.get(sessionId) : undefined;
+        if (!readOnly && this.permissionHandler && allowOption) {
+          try {
+            const approved = await this.permissionHandler({
+              kind,
+              title: (params.toolCall as { title?: string | null }).title ?? null,
+              toolName: (params.toolCall as { name?: string | null }).name ?? null,
+              rawInput: (params.toolCall as { rawInput?: unknown }).rawInput,
+            });
+            if (approved) return { outcome: { outcome: "selected", optionId: allowOption.optionId } };
+          } catch {
+            // Fall through to deny.
+          }
+        }
+        if (sink && !readOnly) {
+          sink.queue.push(`\n[ACP permission] Denied ${kind ?? "unknown"} action for safety (read/search/think only).\n`);
         }
         const reject =
           params.options.find((option) => option.kind === "reject_once") ??
@@ -581,16 +603,49 @@ class AcpHost {
   ): Promise<{ sessionId: string; response: unknown }> {
     const connection = await this.connectionOrThrow();
     let response: unknown;
-    try {
-      await this.pace();
-      response = await timeoutAfter(
-        connection.newSession({ cwd, mcpServers: [] }),
-        connectTimeoutMs(),
-        "Antigravity ACP session/new timed out",
-      );
-    } catch (error) {
-      if (error instanceof Error && error.name === "TimeoutError") this.dispose();
-      throw this.describe(error, "session/new");
+    const mcpServers = tensorMcpToAcpServers(cwd);
+    const withoutTensorLsp = mcpServers.filter((s) => (s as { name?: string }).name !== "tensor-lsp");
+    const attempts = [mcpServers] as Array<typeof mcpServers>;
+    if (withoutTensorLsp.length !== mcpServers.length && withoutTensorLsp.length > 0) {
+      attempts.push(withoutTensorLsp);
+    }
+    if (mcpServers.length > 0) attempts.push([]);
+
+    let lastError: unknown;
+    for (let i = 0; i < attempts.length; i++) {
+      const servers = attempts[i]!;
+      try {
+        await this.pace();
+        response = await timeoutAfter(
+          connection.newSession({ cwd, mcpServers: servers }),
+          connectTimeoutMs(),
+          "Antigravity ACP session/new timed out",
+        );
+        lastError = undefined;
+        if (i > 0) {
+          const hadTensorLsp = mcpServers.some((s) => (s as { name?: string }).name === "tensor-lsp");
+          const keptTensorLsp = servers.some((s) => (s as { name?: string }).name === "tensor-lsp");
+          if (mcpServers.length > 0 && servers.length === 0) {
+            this.pendingMcpNotice = `[ACP] Antigravity: session started without MCP/LSP bridges (session/new rejected MCP config).`;
+          } else if (hadTensorLsp && !keptTensorLsp) {
+            this.pendingMcpNotice = `[ACP] Antigravity: session started without Tensor LSP bridge (session/new rejected MCP config); other MCP servers may still be available.`;
+          } else {
+            this.pendingMcpNotice = `[ACP] Antigravity: session started with degraded MCP config after session/new fallback.`;
+          }
+        }
+        break;
+      } catch (error) {
+        lastError = error;
+        const hasMore = i < attempts.length - 1;
+        if (!hasMore) {
+          if (error instanceof Error && error.name === "TimeoutError") this.dispose();
+          throw this.describe(error, "session/new");
+        }
+      }
+    }
+    if (lastError) {
+      if (lastError instanceof Error && lastError.name === "TimeoutError") this.dispose();
+      throw this.describe(lastError, "session/new");
     }
     const sessionId = asString((response as { sessionId?: unknown })?.sessionId);
     if (!sessionId) throw new Error("Antigravity ACP did not return a session id");
@@ -722,6 +777,11 @@ class AcpHost {
     this.sinks.set(sessionId, { queue });
     this.activePrompts += 1;
 
+    if (this.pendingMcpNotice) {
+      yield `\n${this.pendingMcpNotice}\n`;
+      this.pendingMcpNotice = null;
+    }
+
     let aborted = false;
     let timedOut = false;
     let finished = false;
@@ -830,6 +890,13 @@ function ensureExitHook(): void {
   });
 }
 
+type AcpPermissionHandler = (req: { kind?: string | null; title?: string | null; toolName?: string | null; rawInput?: unknown }) => Promise<boolean>;
+let antigravityPermissionHandler: AcpPermissionHandler | null = null;
+export function setAntigravityAcpPermissionHandler(handler: AcpPermissionHandler | null): void {
+  antigravityPermissionHandler = handler;
+  for (const host of hosts.values()) (host as any).permissionHandler = handler;
+}
+
 function getHost(cwd: string): AcpHost {
   ensureExitHook();
   const command = parseAcpCommand(antigravityAcpCommand());
@@ -839,6 +906,7 @@ function getHost(cwd: string): AcpHost {
     host = new AcpHost(command);
     hosts.set(key, host);
   }
+  host.permissionHandler = antigravityPermissionHandler;
   return host;
 }
 
@@ -889,6 +957,35 @@ export interface AntigravityAcpOptions {
   reuseSession?: boolean;
 }
 
+const ACP_RETRY_ATTEMPTS = 3;
+
+const isAntigravityQuotaOrLimitError = (err: unknown): boolean => {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /quota|rate.?limit|usage (?:limit|exhausted)|credit|billing|payment|plan limit|insufficient|exceeded|too many requests|session (?:limit|exhausted|expired)|concurrency.?limit|capacity|no quota|out of (?:credits|quota)/i.test(
+    msg,
+  );
+};
+
+const isRetryableAntigravityAcpError = (err: unknown): boolean => {
+  if (err instanceof Error && err.name === "AbortError") return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/aborted/i.test(msg)) return false;
+  if (isAntigravityQuotaOrLimitError(err)) return false;
+  return /timed out|timeout|connection closed|closed|econnreset|econnrefused|epipe|socket hang up|terminated|killed|exit|spawn|enoent|transport/i.test(
+    msg,
+  );
+};
+
+function dropHost(cwd: string): void {
+  const command = parseAcpCommand(antigravityAcpCommand());
+  const key = `${cwd}\u0000${command.join("\u0001")}`;
+  const host = hosts.get(key);
+  if (host) {
+    host.dispose();
+    hosts.delete(key);
+  }
+}
+
 /**
  * Stream one text-only completion through `agy acp`.
  *
@@ -900,40 +997,72 @@ export interface AntigravityAcpOptions {
 export async function* streamAntigravityAcp(
   options: AntigravityAcpOptions,
 ): AsyncGenerator<string, void, unknown> {
-  const host = getHost(options.cwd);
+  let attempt = 0;
+  for (;;) {
+    attempt += 1;
+    const host = getHost(options.cwd);
+    let yielded = false;
 
-  if (!options.reuseSession) {
-    const { sessionId } = await host.createSession(options.cwd, options.modelId);
     try {
-      yield* host.streamPrompt(
-        sessionId,
-        flattenAntigravityMessages(options.messages),
-        options.signal,
-      );
-    } finally {
-      await host.deleteSession(sessionId);
-    }
-    return;
-  }
+      if (!options.reuseSession) {
+        const { sessionId } = await host.createSession(options.cwd, options.modelId);
+        try {
+          for await (const delta of host.streamPrompt(
+            sessionId,
+            flattenAntigravityMessages(options.messages),
+            options.signal,
+          )) {
+            yielded = true;
+            yield delta;
+          }
+        } finally {
+          await host.deleteSession(sessionId).catch(() => {});
+        }
+        return;
+      }
 
-  const prepared = await host.preparePrompt(options.cwd, options.modelId, options.messages);
-  if (!prepared?.text) return;
+      const prepared = await host.preparePrompt(options.cwd, options.modelId, options.messages);
+      if (!prepared?.text) return;
 
-  let output = "";
-  try {
-    for await (const delta of host.streamPrompt(
-      prepared.sessionId,
-      prepared.text,
-      options.signal,
-    )) {
-      output += delta;
-      yield delta;
+      let output = "";
+      try {
+        for await (const delta of host.streamPrompt(
+          prepared.sessionId,
+          prepared.text,
+          options.signal,
+        )) {
+          yielded = true;
+          output += delta;
+          yield delta;
+        }
+      } catch (error) {
+        host.abandonSession();
+        throw error;
+      } finally {
+        host.noteOutput(output);
+      }
+      return;
+    } catch (error) {
+      const canRetry =
+        !yielded &&
+        attempt < ACP_RETRY_ATTEMPTS &&
+        !options.signal?.aborted &&
+        isRetryableAntigravityAcpError(error);
+      if (canRetry) {
+        dropHost(options.cwd);
+        await new Promise<void>((resolve) => setTimeout(resolve, 400 * attempt));
+        continue;
+      }
+      if (isAntigravityQuotaOrLimitError(error)) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`Antigravity quota/limit reached: ${msg}`);
+      }
+      if (attempt >= ACP_RETRY_ATTEMPTS && isRetryableAntigravityAcpError(error)) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`Antigravity ACP connection failed after ${ACP_RETRY_ATTEMPTS} attempts: ${msg}`);
+      }
+      throw error;
     }
-  } catch (error) {
-    host.abandonSession();
-    throw error;
-  } finally {
-    host.noteOutput(output);
   }
 }
 

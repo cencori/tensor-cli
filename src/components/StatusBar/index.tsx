@@ -63,19 +63,19 @@ const index = () => {
     return () => clearTimeout(id);
   }, [respLoading, activeSessionRuntimeId]);
 
+  const hasTurnStats = respLoading || workTime > 0 || turnTokens.total > 0;
+
   return (
     <box width={"100%"} paddingX={2}>
-      {respLoading ? (
-        <Computing />
+      {hasTurnStats ? (
+        respLoading ? (
+          <Computing active elapsedMs={workTime} label="Working" />
+        ) : (
+          <Computing active={false} elapsedMs={workTime} label="Done" />
+        )
       ) : (
         <box flexDirection="row" alignItems="center" paddingY={0.5}>
-          <text fg={t.inkMuted}>
-            {`Thought for ${formatDuration(workTime)}`}
-            {turnTokens.total > 0 ? ` · ${formatTokenCount(turnTokens.total)} tokens` : ""}
-            {turnTokens.tokPerSec > 0
-              ? ` · ${turnTokens.tokPerSec >= 10 ? Math.round(turnTokens.tokPerSec) : turnTokens.tokPerSec.toFixed(1)} tok/s`
-              : ""}
-          </text>
+          <text fg={t.inkFaint}> </text>
         </box>
       )}
 

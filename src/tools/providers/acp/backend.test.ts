@@ -139,6 +139,18 @@ describe("ACP text backend", () => {
     expect(probe.ok).toBe(false);
     expect(probe.error).toContain("Authentication required");
   }, 20_000);
+
+  test("warns when session/new degrades MCP config", async () => {
+    process.env.FAKE_ACP_MODE = "reject-tensor-lsp";
+    shutdownAcpProvider("TEST");
+    const text = await callAcp(config(), {
+      cwd: process.cwd(),
+      modelId: "test-gpt-test[high]",
+      messages: [{ role: "user", content: "Say hello." }],
+    });
+    expect(text).toContain("Hello world");
+    expect(text).toMatch(/MCP|LSP bridge|degraded MCP config/);
+  }, 20_000);
 });
 
 describe("ACP session reuse", () => {

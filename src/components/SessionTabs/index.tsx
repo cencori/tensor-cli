@@ -8,6 +8,7 @@ import { type SessionContextValue, useSessions } from "../../providers/SessionPr
 import { useThemePicker } from "../../providers/ThemePickerProvider";
 import { type ToastContextValue, useToast } from "../../providers/ToastProvider";
 import { orderSessionTabs, truncateTabTitle } from "./session-tabs";
+import { isTopLevelSession, sessionNeedsAttention } from "../../providers/session-attention";
 
 const TITLE_MAX = 14;
 /** Alt+1..9 jump straight to that tab. */
@@ -20,7 +21,7 @@ const QUICK_TAB_COUNT = 9;
  * running sessions show a dot.
  */
 const SessionTabs = () => {
-  const { sessions, currentSessionId, selectSession, closeSession, newSession } =
+  const { sessions, currentSessionId, selectSession, closeSession, newSession, jumpToNextWaiting } =
     useSessions() as SessionContextValue;
   const { runningSessionIds, handoffRunningSessionIds } = useModels() as ModelContextValue;
   const { currentTheme: t } = useThemePicker();
@@ -35,7 +36,8 @@ const SessionTabs = () => {
     () => new Set(handoffRunningSessionIds ?? []),
     [handoffRunningSessionIds],
   );
-  const ordered = useMemo(() => orderSessionTabs(sessions), [sessions]);
+  const topLevelSessions = useMemo(() => sessions.filter((s) => isTopLevelSession(s)), [sessions]);
+  const ordered = useMemo(() => orderSessionTabs(topLevelSessions), [topLevelSessions]);
 
   const openTab = useCallback(
     (id: string) => {
@@ -99,6 +101,7 @@ const SessionTabs = () => {
         { key: "ctrl+w", cmd: "session_close" },
         { key: "ctrl+tab", cmd: "session_next" },
         { key: "ctrl+shift+tab", cmd: "session_prev" },
+        { key: "alt+n", cmd: "session_next_waiting" },
         ...Array.from({ length: QUICK_TAB_COUNT }, (_, i) => ({
           key: `alt+${i + 1}`,
           cmd: `session_jump_${i + 1}`,
@@ -148,6 +151,7 @@ const SessionTabs = () => {
                 <text fg={t.accentGreen}>● </text>
               )
             ) : null}
+            {sessionNeedsAttention(sessions, session.id) ? <text fg="#f59e0b">? </text> : null}
             <text
               fg={active ? t.inkStrong : t.inkMuted}
               attributes={active ? TextAttributes.BOLD : undefined}

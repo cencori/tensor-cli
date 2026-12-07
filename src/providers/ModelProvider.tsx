@@ -22,6 +22,12 @@ import { usesTensorPlan } from "../server/inference";
 import { type ChatMessage, fetchSupportedModels, type Model } from "../server/Models";
 import { iterateUntilCancelled } from "../tools/cancellation";
 import { readSavedEffort, saveEffort } from "../tools/effort-store";
+import { buildSummaryMessage, isCondensedSummary, planCondense } from "../tools/harness-condense";
+import {
+  applyCompactionToTranscript,
+  DEFAULT_COMPACTION_KEEP_RECENT_VISIBLE,
+  markMessagesExcludedBeforeCompaction,
+} from "./compaction";
 import { readFromFile } from "../tools/fileHandler";
 import { formatReportForUser } from "../tools/harness-invoke";
 import {
@@ -32,6 +38,7 @@ import {
 } from "../tools/harness-orchestrator";
 import { updatePathData } from "../tools/harness-utils";
 import { readSavedMode, saveMode } from "../tools/mode-store";
+import { readSavedModelId, saveModelId } from "../tools/model-store";
 import {
   activeProviderNames,
   fetchAllProviderModels,
@@ -41,6 +48,10 @@ import type { TokenSnapshot } from "../tools/token-snapshot";
 import { recordTokenUsage } from "../tools/token-usage";
 import { settleRunningMarkers, stripToolCallProse, stripToolMarkers } from "../tools/toolMarkers";
 import { useToast } from "./ToastProvider";
+import { usePermission } from "./PermissionProvider";
+import { getSessionFanoutApi } from "./session-fanout";
+import { setAcpPermissionHandler } from "../tools/providers/acp/backend";
+import { setAntigravityAcpPermissionHandler } from "../tools/providers/antigravity/acp";
 /** Shape returned by orchestrator.getEstimatedTokens(). All values are estimates (chars / 3.5). */
 export type TokenStats = ReturnType<typeof orchestrator.getEstimatedTokens>;
 
@@ -52,9 +63,70 @@ export type TurnTokenStats = {
   requests: number;
   /** Output-generation throughput, tokens/sec, measured over active generation time. */
   tokPerSec: number;
+  /** Cached input tokens (if provider reports them). */
+  cachedInput: number;
+  /** True when this turn used provider-reported usage (not only estimates). */
+  hasProviderUsage: boolean;
 };
 
-type TurnTokenBaseline = Pick<TurnTokenStats, "input" | "output" | "requests">;
+type TurnTokenBaseline = Pick<TurnTokenStats, "input" | "output" | "requests" | "cachedInput">;
+
+const ACP_PROVIDER_LABELS: Record<string, string> = {
+  CODEX: "Codex ACP",
+  CLAUDE_CODE: "Claude Code ACP",
+  OPENCODE: "OpenCode ACP",
+  ANTIGRAVITY: "Antigravity ACP",
+  HERMES: "Hermes ACP",
+};
+
+function acpProviderLabel(provider?: string | null): string | null {
+  const key = (provider ?? "").trim().toUpperCase();
+  return ACP_PROVIDER_LABELS[key] ?? null;
+}
+
+function modelCapabilityScore(model: Model | null | undefined): number {
+  if (!model) return -1;
+  const id = `${model.id ?? ""} ${model.name ?? ""}`.toLowerCase();
+  let score = 0;
+
+  // Explicit capability hints (higher = more capable). Keep easy to tune.
+  const ranked: Array<[RegExp, number]> = [
+    [/\biceman\b/, 5000],
+    [/\bopus\b/, 4500],
+    [/\bgpt-5\b/, 4200],
+    [/\bo3\b/, 4000],
+    [/\bo1\b/, 3800],
+    [/\bsonnet\b/, 3400],
+    [/\bgemini[- ]2\.5[- ]pro\b|\b2\.5[- ]pro\b/, 3300],
+    [/\bpro\b/, 3000],
+    [/\bdeepseek[- ]r1\b|\br1\b/, 2900],
+    [/\bdeepseek\b/, 2600],
+    [/\bglm[- ]5\b/, 2500],
+    [/\bqwen\b/, 2200],
+    [/\bflash\b/, 1800],
+    [/\bmini\b|\blite\b|\bsmall\b/, 1000],
+  ];
+  for (const [re, points] of ranked) {
+    if (re.test(id)) {
+      score = Math.max(score, points);
+      break;
+    }
+  }
+
+  const ctx = typeof model.context_window === "number" && Number.isFinite(model.context_window)
+    ? model.context_window
+    : getModelContextWindow(model);
+  // Context window is a secondary signal (small weight).
+  score += Math.max(0, Math.floor((ctx > 0 ? ctx : 0) / 1000));
+
+  // Small ACP/provider preference when names are otherwise similar.
+  const provider = (model.provider ?? "").toUpperCase();
+  if (provider === "OPENCODE") score += 20;
+  if (provider === "CODEX") score += 15;
+  if (provider === "CLAUDE_CODE") score += 15;
+
+  return score;
+}
 
 const EMPTY_TURN_TOKENS: TurnTokenStats = {
   input: 0,
@@ -62,11 +134,18 @@ const EMPTY_TURN_TOKENS: TurnTokenStats = {
   total: 0,
   requests: 0,
   tokPerSec: 0,
+  cachedInput: 0,
+  hasProviderUsage: false,
 };
 
 function turnBaseline(): TurnTokenBaseline {
   const stats = orchestrator.getEstimatedTokens();
-  return { input: stats.sessionInput, output: stats.sessionOutput, requests: stats.requests };
+  return {
+    input: stats.sessionInput,
+    output: stats.sessionOutput,
+    requests: stats.requests,
+    cachedInput: stats.sessionCachedInput ?? 0,
+  };
 }
 
 function turnTokensSince(base: TurnTokenBaseline): TurnTokenStats {
@@ -80,6 +159,8 @@ function turnTokensSince(base: TurnTokenBaseline): TurnTokenStats {
     total: input + output,
     requests: Math.max(0, stats.requests - base.requests),
     tokPerSec: 0,
+    cachedInput: Math.max(0, (stats.sessionCachedInput ?? 0) - (base.cachedInput ?? 0)),
+    hasProviderUsage: Boolean((stats as any).hasProviderUsage),
   };
 }
 
@@ -89,7 +170,9 @@ function sameTurnTokens(a: TurnTokenStats, b: TurnTokenStats): boolean {
     a.output === b.output &&
     a.total === b.total &&
     a.requests === b.requests &&
-    a.tokPerSec === b.tokPerSec
+    a.tokPerSec === b.tokPerSec &&
+    a.cachedInput === b.cachedInput &&
+    a.hasProviderUsage === b.hasProviderUsage
   );
 }
 
@@ -141,6 +224,8 @@ export type ModelContextValue = {
   redoLastTurn: () => UndoCommandResult;
   /** Drop undo/redo state when the transcript is cleared or swapped. */
   clearUndoHistory: () => void;
+  /** Manually compact context for the active session. */
+  requestCompaction: () => { ok: boolean; message: string; status: "applied" | "noop" | "queued" | "cancelled" | "error" | "unavailable" };
   /** Total characters across all non-error messages in the chat. */
   sessionCharCount: number;
   /** Raw counters from the orchestrator (context, baseline, sessionInput, sessionOutput, requests). */
@@ -149,6 +234,11 @@ export type ModelContextValue = {
   captureTokenSnapshot: () => TokenSnapshot;
   /** Restore a saved session's counters; null resets them to zero. */
   restoreTokenSnapshot: (snapshot: TokenSnapshot | null) => void;
+  /** Persist/restore inline tool diffs so edit/write previews survive restart. */
+  captureToolDiffs: () => Record<string, import("../components/DiffView").FileDiff[]>;
+  restoreToolDiffs: (diffs?: Record<string, import("../components/DiffView").FileDiff[]> | null) => void;
+  captureCompactionMeta: () => { at: number; summaryMessageId?: number; keptRecentVisible?: number } | null;
+  restoreCompactionMeta: (meta?: { at: number; summaryMessageId?: number; keptRecentVisible?: number } | null) => void;
   /**
    * Estimated context-window usage: the larger of the fixed prompt + chat
    * history and the biggest request actually sent this session (input + output).
@@ -288,7 +378,7 @@ const makeRuntime = (
     turnKey: 0,
     userTurnKeys: new WeakMap(),
     recordedTokens: { input: 0, output: 0, requests: 0 },
-    turnBaseline: { input: 0, output: 0, requests: 0 },
+    turnBaseline: { input: 0, output: 0, requests: 0, cachedInput: 0 },
     turnGenerationMs: 0,
     lastTurnOutputTokens: 0,
     lastTokSampleAt: 0,
@@ -351,6 +441,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
             rt.orchestrator.setContextWindow(next ? getModelContextWindow(next) : null);
           }
         }
+        if (next?.id) saveModelId(next.id);
         return next;
       });
     },
@@ -360,6 +451,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
   const sessionMetaRef = useRef<Map<string, { title: string }>>(new Map());
   const backgroundPersistRef = useRef<((id: string, messages: MessageType[]) => void) | null>(null);
   const drainHandoffQueueRef = useRef<(runtimeId: string) => void>(() => {});
+  const applyCompactionMarkerToTranscriptRef = useRef<(runtimeId: string) => void>(() => {});
   const listSessionRosterRef = useRef<
     (requestingSessionId: string) => Array<{
       id: string;
@@ -449,6 +541,59 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
   const [workTimer, setWorkTimer] = useState<number>(0);
 
   const toast = useToast();
+  const permission = usePermission();
+
+  const attachApprovalHandler = useCallback((orch: HarnessOrchestrator) => {
+    orch.approvalHandler = async (req: any) => {
+      const result = await permission.requestPermission(req);
+      const detail = req?.cmd?.trim?.() || req?.targetFile?.trim?.() || "";
+      const tool = String(req?.tool ?? "");
+      if (result.decision === "allow_once") {
+        await (orch as any).grantOncePermission?.(tool, detail).catch(() => {});
+        return true;
+      }
+      if (result.decision === "allow_session") {
+        const match = detail ? `${tool}:${detail}` : tool;
+        await (orch as any).grantSessionPermissionRule?.({ match, action: "allow", reason: "allowed for session" }).catch(() => {});
+        return true;
+      }
+      if (result.decision === "allow_always") {
+        const match = detail ? `${tool}:${detail}` : tool;
+        await (orch as any).persistPermissionRule?.({ match, action: "allow", reason: "allowed by user (always)" }).catch(() => {});
+        return true;
+      }
+      return false;
+    };
+  }, [permission]);
+
+  useEffect(() => {
+    attachApprovalHandler(orchestrator);
+    for (const rt of runtimesRef.current.values()) {
+      attachApprovalHandler(rt.orchestrator);
+    }
+
+    const acpHandler = async (req: { kind?: string | null; title?: string | null; toolName?: string | null; rawInput?: unknown }) => {
+      const detail =
+        (typeof req.title === "string" && req.title.trim()) ||
+        (typeof req.toolName === "string" && req.toolName.trim()) ||
+        (typeof req.rawInput === "string" ? req.rawInput : "");
+      const result = await permission.requestPermission({
+        tool: `acp_${req.kind ?? req.toolName ?? "tool"}`,
+        cmd: typeof detail === "string" ? detail : undefined,
+        session: { planMode: false, questionsPending: false, headless: false, autoApprove: false, noWeb: false },
+      } as any);
+      return result.decision !== "deny";
+    };
+    setAcpPermissionHandler("*", acpHandler);
+    setAntigravityAcpPermissionHandler(acpHandler);
+
+    return () => {
+      orchestrator.approvalHandler = null;
+      for (const rt of runtimesRef.current.values()) rt.orchestrator.approvalHandler = null;
+      setAcpPermissionHandler("*", null);
+      setAntigravityAcpPermissionHandler(null);
+    };
+  }, [attachApprovalHandler, permission]);
   const [respLoading, setRespLoading] = useState<boolean>(false);
   // Mirrors the orchestrator's queue so the input area can show what is waiting.
   const [steering, setSteering] = useState<readonly string[]>(() => [
@@ -496,7 +641,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
   const [tokenStats, setTokenStats] = useState<TokenStats>(() => orchestrator.getEstimatedTokens());
   // Token counters at the moment the current turn started. Subtracting the live
   // counters from this baseline yields that turn's own cost.
-  const turnBaselineRef = useRef<TurnTokenBaseline>({ input: 0, output: 0, requests: 0 });
+  const turnBaselineRef = useRef<TurnTokenBaseline>({ input: 0, output: 0, requests: 0, cachedInput: 0 });
   const [turnTokens, setTurnTokens] = useState<TurnTokenStats>(EMPTY_TURN_TOKENS);
   // Orchestrator counters already persisted. The counters are monotonic within a
   // session, so the difference against this snapshot is what still needs writing.
@@ -565,6 +710,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     // New sessions inherit the currently selected model so the user can pick a
     // model once and open more tabs; changing it later is per-session.
     const rt = makeRuntime(id, useDefault ? orchestrator : undefined, activeModel);
+    attachApprovalHandler(rt.orchestrator);
     // Seed mode/effort from current settings.
     rt.isPlanMode = _isPlanMode;
     rt.orchestrator.setPlanMode(rt.isPlanMode);
@@ -606,11 +752,15 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
   const deleteSessionRuntime = useCallback(
     (id: string) => {
       const rt = runtimesRef.current.get(id);
-      if (rt) {
-        void rt.orchestrator.endAcpChats();
-      }
       runtimesRef.current.delete(id);
       sessionMetaRef.current.delete(id);
+      if (rt) {
+        // ACP chats/hosts are global; only tear them down when no other runtimes remain.
+        const hasOtherRuntimes = runtimesRef.current.size > 0;
+        if (!hasOtherRuntimes) {
+          void rt.orchestrator.endAcpChats();
+        }
+      }
       if (activeRuntimeIdRef.current === id) {
         activeRuntimeIdRef.current = null;
         setActiveSessionRuntimeId(null);
@@ -875,6 +1025,27 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     [activeOrchestrator],
   );
 
+  const captureToolDiffs = useCallback(
+    () => activeOrchestrator().exportToolDiffs(),
+    [activeOrchestrator],
+  );
+
+  const restoreToolDiffs = useCallback(
+    (diffs?: Record<string, import("../components/DiffView").FileDiff[]> | null) => {
+      activeOrchestrator().restoreToolDiffs(diffs ?? null);
+    },
+    [activeOrchestrator],
+  );
+
+  const lastCompactionRef = useRef<{ at: number; summaryMessageId?: number; keptRecentVisible?: number } | null>(null);
+  const captureCompactionMeta = useCallback(() => lastCompactionRef.current, []);
+  const restoreCompactionMeta = useCallback(
+    (meta?: { at: number; summaryMessageId?: number; keptRecentVisible?: number } | null) => {
+      lastCompactionRef.current = meta ?? null;
+    },
+    [],
+  );
+
   /**
    * Swap the orchestrator's counters for a saved session's snapshot and refresh
    * the UI immediately. The recorded/turn baselines move with the counters so
@@ -899,6 +1070,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         input: stats.sessionInput,
         output: stats.sessionOutput,
         requests: stats.requests,
+        cachedInput: stats.sessionCachedInput ?? 0,
       };
       setTokenStats(stats);
       setTurnTokens(EMPTY_TURN_TOKENS);
@@ -937,23 +1109,38 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
   const updateThinkingWord = useCallback(() => {}, []);
 
   const mapMessagesToSession = useCallback((messages: MessageType[]): ChatMessage[] => {
-    return (
-      messages
-        // "notice" messages are sub-agent reports: the model gets them through the orchestrator's
-        // pendingContext buffer, so including them here would duplicate the same report.
-        .filter(
-          (msg) =>
-            msg.type !== "error" &&
-            msg.type !== "notice" &&
-            !msg.handoffBubbleId &&
-            Boolean(msg.msg),
-        )
-        .map((message) => ({
-          role: message.type === "bot" ? ("assistant" as const) : ("user" as const),
-          content: stripToolCallProse(stripToolMarkers(message.msg as string)).trim(),
-        }))
-        .filter((m) => m.content !== "")
-    ); // a bot message that was only tool calls
+    const mapped = messages
+      // "notice" messages are sub-agent reports: the model gets them through the orchestrator's
+      // pendingContext buffer, so including them here would duplicate the same report.
+      .filter(
+        (msg) =>
+          msg.type !== "error" &&
+          msg.type !== "notice" &&
+          !msg.handoffBubbleId &&
+          !msg.hidden &&
+          !msg.excludeFromContext &&
+          Boolean(msg.msg),
+      )
+      .map((message) => ({
+        role: message.type === "bot" ? ("assistant" as const) : ("user" as const),
+        content: stripToolCallProse(stripToolMarkers(message.msg as string)).trim(),
+      }))
+      .filter((m) => m.content !== "");
+
+    // Memory/latency guard: keep recent context bounded for long-running sessions.
+    const MAX_CONTEXT_MESSAGES = 80;
+    const MAX_CONTEXT_CHARS = 120_000;
+    const sliced = mapped.slice(-MAX_CONTEXT_MESSAGES);
+    let total = 0;
+    const keptRev: ChatMessage[] = [];
+    for (let i = sliced.length - 1; i >= 0; i--) {
+      const m = sliced[i]!;
+      const len = typeof m.content === "string" ? m.content.length : 0;
+      if (keptRev.length > 0 && total + len > MAX_CONTEXT_CHARS) break;
+      keptRev.push(m);
+      total += len;
+    }
+    return keptRev.reverse();
   }, []);
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -1009,16 +1196,18 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
 
       setModels(merged);
       // Reconcile all runtimes so each keeps its own model if still available.
+      const savedModelId = readSavedModelId();
+      const savedModel = savedModelId ? merged.find((m) => m.id === savedModelId) ?? null : null;
       for (const rt of runtimesRef.current.values()) {
         const wanted = rt.desiredModelId ?? rt.model?.id ?? null;
         const resolved = wanted ? merged.find((m) => m.id === wanted) : null;
-        rt.model = resolved ?? merged[0] ?? null;
+        rt.model = resolved ?? savedModel ?? merged[0] ?? null;
         rt.desiredModelId = rt.model?.id ?? null;
         rt.orchestrator.setContextWindow(rt.model ? getModelContextWindow(rt.model) : null);
       }
       const activeRtId = activeRuntimeIdRef.current;
       const activeRtModel = activeRtId ? runtimesRef.current.get(activeRtId)?.model ?? null : null;
-      setActiveModel(activeRtModel ?? merged[0] ?? null);
+      setActiveModel(activeRtModel ?? savedModel ?? merged[0] ?? null);
       if (tensorError) setError(tensorError);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch models");
@@ -1032,16 +1221,18 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
   // backend that cannot serve it. Reconcile all runtimes so per-session models remain valid.
   useEffect(() => {
     if (models.length === 0) return;
+    const savedModelId = readSavedModelId();
+    const savedModel = savedModelId ? models.find((m) => m.id === savedModelId) ?? null : null;
     for (const rt of runtimesRef.current.values()) {
       const wanted = rt.desiredModelId ?? rt.model?.id ?? null;
       const resolved = wanted ? models.find((m) => m.id === wanted) : null;
-      rt.model = resolved ?? models[0] ?? null;
+      rt.model = resolved ?? savedModel ?? models[0] ?? null;
       rt.desiredModelId = rt.model?.id ?? null;
       rt.orchestrator.setContextWindow(rt.model ? getModelContextWindow(rt.model) : null);
     }
     const activeRtId = activeRuntimeIdRef.current;
     const activeRtModel = activeRtId ? runtimesRef.current.get(activeRtId)?.model ?? null : null;
-    setActiveModel(activeRtModel ?? models[0] ?? null);
+    setActiveModel(activeRtModel ?? savedModel ?? models[0] ?? null);
   }, [models, setActiveModel]);
 
   useEffect(() => {
@@ -1076,6 +1267,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     rt.respLoading = false;
     setRespLoading(false);
     syncRunningSessionIds();
+    void getSessionFanoutApi()?.updateSessionState(runtimeId!, { state: "stopped", pendingApproval: undefined as any });
     toast?.show("Thinking Interrupted!", "notification!");
   }, [rtSetWorkTimer, syncRunningSessionIds, toast]);
 
@@ -1086,7 +1278,10 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     (id: string, updater: React.SetStateAction<MessageType[]>) => {
       const rt = runtimesRef.current.get(id);
       if (!rt) return;
-      rt.messages = typeof updater === "function" ? updater(rt.messages) : updater;
+      const next = typeof updater === "function" ? updater(rt.messages) : updater;
+      // Long-run memory guard: keep in-memory transcript bounded.
+      const MAX_IN_MEMORY_MESSAGES = 300;
+      rt.messages = next.length > MAX_IN_MEMORY_MESSAGES ? next.slice(-MAX_IN_MEMORY_MESSAGES) : next;
       if (activeRuntimeIdRef.current === id) {
         setSessionMessages(rt.messages);
       } else if (!rt.isBubble) {
@@ -1145,6 +1340,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
 
       rt.isGenerating = true;
       rt.respLoading = true;
+      void getSessionFanoutApi()?.updateSessionState(runtimeId, { state: "running" });
       rt.interrupted = false;
       rt.turnStarted = performance.now();
       if (activeRuntimeIdRef.current === runtimeId) {
@@ -1158,10 +1354,12 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
       const started = rt.turnStarted;
       // Snapshot the session counters before the first model call so the status
       // line can show what this turn alone consumed.
+      const startStats = orch.getEstimatedTokens();
       rt.turnBaseline = {
-        input: orch.getEstimatedTokens().sessionInput,
-        output: orch.getEstimatedTokens().sessionOutput,
-        requests: orch.getEstimatedTokens().requests,
+        input: startStats.sessionInput,
+        output: startStats.sessionOutput,
+        requests: startStats.requests,
+        cachedInput: startStats.sessionCachedInput ?? 0,
       };
       rt.turnGenerationMs = 0;
       rt.lastTurnOutputTokens = 0;
@@ -1294,6 +1492,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         // next turn's reserve: the server still saw this lease and answered 409 concurrency_limit,
         // which surfaced as "Another task is still running" with nothing actually running.
         if (billingKey) await finishBillingTurn(billingKey);
+        const wasInterrupted = rt.interrupted;
         rt.isGenerating = false;
         rt.respLoading = false;
         if (activeRuntimeIdRef.current === runtimeId) {
@@ -1301,6 +1500,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
           setRespLoading(false);
         }
         syncRunningSessionIds();
+        void getSessionFanoutApi()?.updateSessionState(runtimeId, { state: wasInterrupted ? "stopped" : "idle", pendingApproval: undefined as any });
 
         // A correction queued after the loop's last step never reached the
         // model. Re-submit it as a normal user message so the auto-turn effect
@@ -1330,7 +1530,8 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         const now = performance.now();
         const dt = Math.max(0, now - (rt.lastTokSampleAt || now));
         if (turnOutput > rt.lastTurnOutputTokens) {
-          rt.turnGenerationMs += Math.min(dt, TOKEN_REFRESH_MS * 2);
+          // First output sample: don't count pre-first-token thinking time.
+          rt.turnGenerationMs += rt.turnGenerationMs === 0 ? Math.min(dt, TOKEN_REFRESH_MS) : Math.min(dt, TOKEN_REFRESH_MS * 2);
         }
         rt.lastTurnOutputTokens = turnOutput;
         rt.lastTokSampleAt = now;
@@ -1342,6 +1543,8 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
           total: turnInput + turnOutput,
           requests: Math.max(0, stats.requests - rt.turnBaseline.requests),
           tokPerSec,
+          cachedInput: Math.max(0, (stats.sessionCachedInput ?? 0) - (rt.turnBaseline.cachedInput ?? 0)),
+          hasProviderUsage: Boolean((stats as any).hasProviderUsage),
         });
         // Commit this turn's usage now instead of waiting for the periodic flush.
         const fIn = Math.max(0, stats.sessionInput - rt.recordedTokens.input);
@@ -1356,6 +1559,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         // error. Previously this ran only after a clean stream, so a stopped or
         // failed turn left the previous turn's time on screen.
         rtSetWorkTimer(runtimeId, performance.now() - started);
+        applyCompactionMarkerToTranscriptRef.current(runtimeId);
         // Carry "this turn was interrupted" into the next turn's prompt, on every
         // exit path (normal, interrupted, or failed). The old code set this true
         // inside the loop and then unconditionally false right after it, so the
@@ -1386,6 +1590,106 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     ],
   );
 
+  const maybeUpgradeAcpModelForHandoff = useCallback(
+    (
+      targetRuntimeId: string,
+      handoff?: { task?: string; reason?: string },
+    ): { switched: boolean; modelName?: string; harness?: string; reason?: string; fromModel?: string } => {
+      const rt = runtimesRef.current.get(targetRuntimeId);
+      if (!rt?.model) return { switched: false };
+      const currentHarness = acpProviderLabel(rt.model.provider);
+      if (!currentHarness) return { switched: false };
+      if (process.env.TENSOR_ACP_HANDOFF_AUTOSWITCH === "0") return { switched: false };
+
+      const taskText = `${handoff?.reason ?? ""}\n${handoff?.task ?? ""}`.toLowerCase();
+      const complexTask =
+        taskText.length > 500 ||
+        /\b(complex|complicated|large|refactor|architecture|multi[- ]file|deep|difficult|migration|rewrite|investigate|debug|performance)\b/.test(
+          taskText,
+        );
+      const simpleTask =
+        !complexTask &&
+        taskText.length > 0 &&
+        taskText.length <= 220 &&
+        /\b(typo|rename|small|minor|simple|quick|docs?|comment|format|cleanup|nit|todo|readme|chore)\b/.test(
+          taskText,
+        );
+      if (!complexTask && !simpleTask) return { switched: false };
+
+      const allowCrossProvider = process.env.TENSOR_ACP_HANDOFF_CROSS_PROVIDER !== "0";
+      const currentScore = modelCapabilityScore(rt.model);
+      let best: Model | null = null;
+      let bestHarness: string | null = null;
+      for (const [id, other] of runtimesRef.current.entries()) {
+        if (id === targetRuntimeId || !other.model) continue;
+        const otherHarness = acpProviderLabel(other.model.provider);
+        if (!otherHarness) continue; // only ACP->ACP candidates
+        if (!allowCrossProvider && (other.model.provider ?? "").toUpperCase() !== (rt.model.provider ?? "").toUpperCase()) {
+          continue;
+        }
+        const score = modelCapabilityScore(other.model);
+        if (complexTask) {
+          if (score <= currentScore) continue;
+          if (!best || score > modelCapabilityScore(best)) {
+            best = other.model;
+            bestHarness = otherHarness;
+          }
+        } else {
+          // simple task: prefer a lesser model (closest lower score) to save stronger tokens
+          if (score >= currentScore) continue;
+          if (!best || score > modelCapabilityScore(best)) {
+            best = other.model;
+            bestHarness = otherHarness;
+          }
+        }
+      }
+      // If no fit model is found (or candidates fail to qualify), do it ourselves.
+      if (!best || !bestHarness || best.id === rt.model.id) return { switched: false };
+
+      // Only switch if there is NOT an empty session already running the fit model
+      // (an empty idle session can be handed off to instead).
+      const hasEmptySessionRunningFitModel = [...runtimesRef.current.entries()].some(([id, other]) => {
+        if (id === targetRuntimeId) return false;
+        if (other.isGenerating || other.activeBubbleHandoffs > 0) return false;
+        if ((other.model?.id ?? other.desiredModelId) !== best!.id) return false;
+        const msgs = other.messages.filter((m) => !m.hidden && (m.type === "user" || m.type === "bot"));
+        return msgs.length === 0;
+      });
+      if (hasEmptySessionRunningFitModel) return { switched: false };
+
+      const fromModel = rt.model.name ?? rt.model.id;
+      rt.model = best;
+      rt.desiredModelId = best.id;
+      rt.orchestrator.setContextWindow(getModelContextWindow(best));
+      if (activeRuntimeIdRef.current === targetRuntimeId) {
+        _setActiveModel(best);
+        saveModelId(best.id);
+      }
+      return {
+        switched: true,
+        modelName: best.name ?? best.id,
+        harness: bestHarness,
+        fromModel,
+        reason: complexTask ? "complex task" : "simple task",
+      };
+    },
+    [],
+  );
+
+  const applyCompactionMarkerToTranscript = useCallback((runtimeId: string) => {
+    const rt = runtimesRef.current.get(runtimeId);
+    if (!rt) return;
+    const next = markMessagesExcludedBeforeCompaction(rt.messages);
+    if (next !== rt.messages) {
+      rtSetMessages(runtimeId, next);
+      if (!lastCompactionRef.current) {
+        const marker = [...next].reverse().find((m) => m.type === "bot" && typeof m.msg === "string" && m.msg.includes("**Context compacted**"));
+        if (marker) lastCompactionRef.current = { at: Date.now(), summaryMessageId: marker.id, keptRecentVisible: DEFAULT_COMPACTION_KEEP_RECENT_VISIBLE };
+      }
+    }
+  }, [rtSetMessages]);
+  applyCompactionMarkerToTranscriptRef.current = applyCompactionMarkerToTranscript;
+
   const drainHandoffQueue = useCallback(
     (runtimeId: string) => {
       const rt = runtimesRef.current.get(runtimeId);
@@ -1399,6 +1703,24 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         return;
       }
 
+      const acpUpgrade = maybeUpgradeAcpModelForHandoff(runtimeId, {
+        task: next.task,
+        reason: next.reason,
+      });
+      if (acpUpgrade.switched && acpUpgrade.modelName && acpUpgrade.harness) {
+        const detail = acpUpgrade.reason
+          ? ` (${acpUpgrade.reason}${acpUpgrade.fromModel ? `, from ${acpUpgrade.fromModel}` : ""})`
+          : "";
+        const noticeMsg = `Context Handoff [${acpUpgrade.modelName}] ~ [${acpUpgrade.harness}]${detail}`;
+        rt.messages = [
+          ...rt.messages,
+          { id: Date.now() + Math.floor(Math.random() * 1000), type: "notice", model: rt.model?.name, msg: noticeMsg },
+        ];
+        if (activeRuntimeIdRef.current === runtimeId) {
+          setSessionMessages(rt.messages);
+        }
+      }
+
       if (next.isolated) {
         // Bubble: run in clean ephemeral context, no target-session transcript pollution.
         rt.activeHandoff = null;
@@ -1407,6 +1729,7 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
 
         const bubbleId = `bubble:${runtimeId}:${next.id}`;
         const bubbleRt = makeRuntime(bubbleId, undefined, rt.model ?? null);
+        attachApprovalHandler(bubbleRt.orchestrator);
         bubbleRt.isBubble = true;
         bubbleRt.bubbleTargetSessionId = runtimeId;
         bubbleRt.desiredModelId = rt.model?.id ?? rt.desiredModelId ?? null;
@@ -1750,6 +2073,92 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     orch.clearSteering();
   }, []);
 
+  const requestCompaction = useCallback(() => {
+    const runtimeId = activeRuntimeIdRef.current;
+    const rt = runtimeId ? runtimesRef.current.get(runtimeId) : undefined;
+    const orch = rt?.orchestrator ?? orchestrator;
+    if (!runtimeId || !rt) return { ok: false, message: "No active session to compact.", status: "unavailable" as const };
+
+    if (rt.isGenerating) {
+      orch.requestCompaction();
+      return { ok: true, message: "Compaction requested. It will run at the next step.", status: "queued" as const };
+    }
+
+    const all = rt.messages.filter((m) => !m.hidden && (m.type === "user" || m.type === "bot") && Boolean(m.msg?.trim()));
+    if (all.length < 4) {
+      return { ok: false, message: "Not enough context to compact yet.", status: "noop" as const };
+    }
+    const modelId = rt.model?.id ?? activeModel?.id ?? "";
+    if (!modelId) {
+      return { ok: false, message: "Select a model before compacting.", status: "unavailable" as const };
+    }
+
+    rtSetLoading(runtimeId, true);
+    void (async () => {
+      try {
+        if (rt.interrupted) {
+          toast?.show("Compaction cancelled.", "notification");
+          return;
+        }
+        // Keep the last N visible messages; summarize everything before them.
+        const keepCount = DEFAULT_COMPACTION_KEEP_RECENT_VISIBLE;
+        const oldUi = all.slice(0, -keepCount);
+        const toChat = (messages: MessageType[]): ChatMessage[] =>
+          messages
+            .filter((msg) => (msg.type === "user" || msg.type === "bot") && Boolean(msg.msg))
+            .map((message) => ({
+              role: message.type === "bot" ? ("assistant" as const) : ("user" as const),
+              content: stripToolCallProse(stripToolMarkers(String(message.msg ?? ""))).trim(),
+            }))
+            .filter((m) => m.content !== "");
+        const oldChat = toChat(oldUi);
+        if (oldChat.length === 0) {
+          toast?.show("Not enough context to compact.", "error");
+          return;
+        }
+
+        const previous = oldChat.find((m) => isCondensedSummary(m)) ?? null;
+        const fresh = oldChat.filter((m) => !isCondensedSummary(m));
+        const plan = { old: oldChat, fresh: fresh.length > 0 ? fresh : oldChat, previous };
+        const chat = async (messages: ChatMessage[], maxTokens: number) =>
+          orch.compactMessages(modelId, messages, maxTokens);
+        const summary = await buildSummaryMessage(plan, chat);
+        const summaryText =
+          typeof summary.content === "string" ? summary.content : String(summary.content ?? "");
+
+        // If a turn started or user interrupted while we were summarizing, don't clobber state.
+        if (rt.interrupted || rt.isGenerating) {
+          toast?.show("Compaction finished but was not applied because the session changed state.", "notification");
+          return;
+        }
+
+        const applied = applyCompactionToTranscript({
+          messages: rt.messages,
+          summaryText,
+          model: rt.model?.name,
+          keepRecentVisible: DEFAULT_COMPACTION_KEEP_RECENT_VISIBLE,
+          id: Date.now(),
+        });
+        rt.redo = [];
+        if (activeRuntimeIdRef.current === runtimeId) redoMessagesRef.current = [];
+        rtSetMessages(runtimeId, applied.messages);
+        lastCompactionRef.current = {
+          at: Date.now(),
+          summaryMessageId: applied.summaryMessage.id,
+          keptRecentVisible: DEFAULT_COMPACTION_KEEP_RECENT_VISIBLE,
+        };
+        orch.clearSteering();
+        toast?.show("Context compacted.", "success");
+      } catch (e) {
+        toast?.show(e instanceof Error ? e.message : "Compaction failed.", "error");
+      } finally {
+        rtSetLoading(runtimeId, false);
+      }
+    })();
+
+    return { ok: true, message: "Compacting context...", status: "applied" as const };
+  }, [toast, activeModel, rtSetLoading, rtSetMessages]);
+
   useEffect(() => {
     const fetchCurrentSavedActiveAgent = async () => {
       try {
@@ -1827,7 +2236,8 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         const dt = Math.max(0, now - (rt.lastTokSampleAt || now));
         if (turnOutput > rt.lastTurnOutputTokens) {
           // Credit only intervals where output grew; avoids diluting tok/s with tool/wait time.
-          rt.turnGenerationMs += Math.min(dt, TOKEN_REFRESH_MS * 2);
+          // First output sample: don't count pre-first-token thinking time.
+          rt.turnGenerationMs += rt.turnGenerationMs === 0 ? Math.min(dt, TOKEN_REFRESH_MS) : Math.min(dt, TOKEN_REFRESH_MS * 2);
         }
         rt.lastTurnOutputTokens = turnOutput;
         rt.lastTokSampleAt = now;
@@ -1842,6 +2252,8 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         total: turnInput + turnOutput,
         requests: Math.max(0, next.requests - baseline.requests),
         tokPerSec,
+        cachedInput: Math.max(0, (next.sessionCachedInput ?? 0) - (baseline.cachedInput ?? 0)),
+        hasProviderUsage: Boolean((next as any).hasProviderUsage),
       };
       if (rt) rt.turnTokens = turn;
       setTurnTokens((prev) => (sameTurnTokens(prev, turn) ? prev : turn));
@@ -1941,10 +2353,15 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
         undoLastTurn,
         redoLastTurn,
         clearUndoHistory,
+        requestCompaction,
         sessionCharCount,
         tokenStats,
         captureTokenSnapshot,
         restoreTokenSnapshot,
+        captureToolDiffs,
+        restoreToolDiffs,
+        captureCompactionMeta,
+        restoreCompactionMeta,
         contextUsed,
         contextLimit,
         contextPercent,

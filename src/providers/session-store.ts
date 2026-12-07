@@ -31,6 +31,23 @@ export type SessionTimestamps = {
 /** Plan/build mode captured with a session, so resuming restores it. */
 export type StoredSessionMode = "plan" | "build";
 
+export type StoredSessionState =
+  | "running"
+  | "waiting_for_approval"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "idle";
+
+export type StoredWorktree = {
+  path: string;
+  branch: string;
+};
+
+export type StoredPendingApproval = {
+  summary: string;
+};
+
 /** The canonical shape written back to `SESSIONS.json`. */
 export type StoredSessionRecord = SessionTimestamps & {
   id: string;
@@ -45,6 +62,24 @@ export type StoredSessionRecord = SessionTimestamps & {
   mode?: StoredSessionMode;
   /** Model selected for this session. Absent on legacy sessions. */
   modelId?: string;
+  /** Persisted inline edit/write diffs keyed by tool marker id. */
+  toolDiffs?: Record<string, import("../components/DiffView").FileDiff[]>;
+  /** Last compaction metadata (backward-compatible, optional). */
+  compaction?: {
+    at: number;
+    summaryMessageId?: number;
+    keptRecentVisible?: number;
+  };
+  /** Parent session id for a fan-out child session. */
+  parentId?: string;
+  /** Worktree bound to this session (usually child fan-out sessions). */
+  worktree?: StoredWorktree;
+  /** Lifecycle state for fan-out/agent sessions. */
+  state?: StoredSessionState;
+  /** Pending approval/request blocking this session. */
+  pendingApproval?: StoredPendingApproval;
+  /** Per-session child sidebar visibility (persisted). */
+  sidebarOpen?: boolean;
 };
 
 /**
@@ -163,6 +198,8 @@ export function normalizeStoredMessage(value: unknown, index = 0): MessageType |
     : undefined;
   const handoffBubbleId = firstString(value.handoffBubbleId, value.handoff_bubble_id);
   const handoffBubbleSource = firstString(value.handoffBubbleSource, value.handoff_bubble_source);
+  const hidden = value.hidden === true;
+  const excludeFromContext = value.excludeFromContext === true;
 
   return {
     id,
@@ -172,6 +209,8 @@ export function normalizeStoredMessage(value: unknown, index = 0): MessageType |
     ...(attachments ? { attachments } : {}),
     ...(handoffBubbleId ? { handoffBubbleId } : {}),
     ...(handoffBubbleSource ? { handoffBubbleSource } : {}),
+    ...(hidden ? { hidden: true } : {}),
+    ...(excludeFromContext ? { excludeFromContext: true } : {}),
   };
 }
 
@@ -263,6 +302,64 @@ export function normalizeStoredSession(value: unknown, index = 0): StoredSession
   const mode: StoredSessionMode | undefined =
     rawMode === "plan" || rawMode === "build" ? rawMode : undefined;
   const modelId = firstString(value.modelId, value.model_id, value.model)?.trim();
+  const rawToolDiffs = isRecord(value.toolDiffs) ? (value.toolDiffs as Record<string, unknown>) : undefined;
+  const toolDiffs: StoredSessionRecord["toolDiffs"] = {};
+  if (rawToolDiffs) {
+    const entries = Object.entries(rawToolDiffs).slice(-30); // keep most recent
+    for (const [k, v] of entries) {
+      if (!Array.isArray(v)) continue;
+      const diffs = v
+        .filter((d): d is import("../components/DiffView").FileDiff => isRecord(d) && typeof d.path === "string" && Array.isArray((d as any).rows))
+        .slice(0, 20)
+        .map((d) => {
+          const rows = Array.isArray((d as any).rows) ? (d as any).rows.slice(0, 200) : [];
+          return { ...d, rows } as import("../components/DiffView").FileDiff;
+        });
+      if (diffs.length > 0) toolDiffs![k] = diffs;
+    }
+  }
+
+  const parentId = firstString(value.parentId, value.parent_id, value.parentSessionId)?.trim();
+  const rawWorktree = isRecord(value.worktree) ? (value.worktree as Record<string, unknown>) : undefined;
+  const worktreePath = rawWorktree ? firstString(rawWorktree.path, rawWorktree.dir, rawWorktree.directory)?.trim() : undefined;
+  const worktreeBranch = rawWorktree ? firstString(rawWorktree.branch, rawWorktree.name)?.trim() : undefined;
+  const worktree =
+    worktreePath && worktreeBranch ? { path: worktreePath, branch: worktreeBranch } : undefined;
+
+  const rawState = firstString(value.state, value.status)?.trim().toLowerCase();
+  const state: StoredSessionRecord["state"] =
+    rawState === "running" ||
+    rawState === "waiting_for_approval" ||
+    rawState === "completed" ||
+    rawState === "failed" ||
+    rawState === "stopped" ||
+    rawState === "idle"
+      ? rawState
+      : undefined;
+
+  const rawPending = isRecord(value.pendingApproval)
+    ? (value.pendingApproval as Record<string, unknown>)
+    : undefined;
+  const pendingSummary = rawPending
+    ? firstString(rawPending.summary, rawPending.title, rawPending.message)?.trim()
+    : undefined;
+  const pendingApproval = pendingSummary ? { summary: pendingSummary } : undefined;
+  const sidebarOpen = typeof value.sidebarOpen === "boolean" ? value.sidebarOpen : undefined;
+
+  const rawCompaction = isRecord(value.compaction) ? (value.compaction as Record<string, unknown>) : undefined;
+  const compactionAt = rawCompaction ? firstFiniteNumber(rawCompaction.at, rawCompaction.timestamp) : undefined;
+  const compaction =
+    compactionAt !== undefined
+      ? {
+          at: compactionAt,
+          ...(firstFiniteNumber(rawCompaction?.summaryMessageId) !== undefined
+            ? { summaryMessageId: Number(firstFiniteNumber(rawCompaction?.summaryMessageId)) }
+            : {}),
+          ...(firstFiniteNumber(rawCompaction?.keptRecentVisible) !== undefined
+            ? { keptRecentVisible: Number(firstFiniteNumber(rawCompaction?.keptRecentVisible)) }
+            : {}),
+        }
+      : undefined;
 
   // A stray `{}` or a map's metadata key is not a session. Everything with an
   // id, a title or at least one readable message is kept.
@@ -277,6 +374,13 @@ export function normalizeStoredSession(value: unknown, index = 0): StoredSession
     ...(tokenSnapshot ? { tokenSnapshot } : {}),
     ...(mode ? { mode } : {}),
     ...(modelId ? { modelId } : {}),
+    ...(toolDiffs && Object.keys(toolDiffs).length > 0 ? { toolDiffs } : {}),
+    ...(compaction ? { compaction } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(worktree ? { worktree } : {}),
+    ...(state ? { state } : {}),
+    ...(pendingApproval ? { pendingApproval } : {}),
+    ...(sidebarOpen !== undefined ? { sidebarOpen } : {}),
   };
 }
 

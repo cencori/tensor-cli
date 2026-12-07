@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {
+      "match": "shell:git add . && git commit -m \"chore: update project state\" && git push origin main",
+      "action": "allow",
+      "reason": "allowed by user (always)"
+    }
+  ]
+}

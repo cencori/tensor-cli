@@ -335,11 +335,18 @@ const reportText = (r: SubAgentRun): string => {
   return `${text.slice(0, SUBAGENT_RESULT_CHARS)}\n…[report truncated at ${SUBAGENT_RESULT_CHARS} chars]`;
 };
 
-/** A finished run as a context message for the parent. */
+/** A finished run as hidden context for the parent model (not shown verbatim to user). */
 export function formatFinished(r: SubAgentRun): string {
   const secs = Math.max(0, Math.round(((r.finishedAt ?? Date.now()) - r.startedAt) / 1000));
   const verb = r.status === "done" ? "finished" : r.status;
-  return `[Sub-agent "${r.agent}" (${r.id}) ${verb} after ${secs}s]:\n${reportText(r)}`;
+  return (
+    `[Sub-agent "${r.agent}" (${r.id}) ${verb} after ${secs}s]\n` +
+    `${reportText(r)}\n\n` +
+    `INSTRUCTIONS FOR PARENT: Use this hidden report to answer follow-up questions. ` +
+    `Do not dump the full report to the user. Give a short summary and ask if they have more questions. ` +
+    `If the user asks for more work related to this same task, prefer re-asking the same sub-agent ("${r.agent}") with the right context; ` +
+    `if that agent is unavailable, spawn a new sub-agent with this report as context.`
+  );
 }
 
 /** Detect auth/paywall/access failures from sub-agent start or report text. */
@@ -357,16 +364,24 @@ export function isSubAgentAccessFailure(text: string): boolean {
   );
 }
 
-/** What the user sees when a sub-agent stops: "X is done, here is its report". */
+function shortSubAgentSummary(r: SubAgentRun, max = 320): string {
+  const text = (r.report || "").trim().replace(/\s+/g, " ");
+  if (!text) return r.status === "done" ? "No findings reported." : "No report was left.";
+  return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
+}
+
+/** User-facing completion notice (short). Full report stays in hidden model context. */
 export function formatReportForUser(r: SubAgentRun): string {
   const secs = Math.max(0, Math.round(((r.finishedAt ?? Date.now()) - r.startedAt) / 1000));
-  const head =
-    r.status === "done"
-      ? `is done (${secs}s). Here is its report:`
-      : r.status === "failed"
-        ? `failed after ${secs}s. Here is what it left:`
-        : `was stopped after ${secs}s.`;
-  return `\n Sub-agent "${r.agent}" ${head}\n\n${reportText(r)}\n\n`;
+  if (r.status === "done") {
+    return (
+      `\nSub-agent "${r.agent}" finished (${secs}s).\n` +
+      `Summary: ${shortSubAgentSummary(r)}\n\n` +
+      `Do you have follow-up questions? I can answer from its findings, or ask the same sub-agent to continue / spawn one with the right context.\n`
+    );
+  }
+  const head = r.status === "failed" ? `failed after ${secs}s` : `was stopped after ${secs}s`;
+  return `\nSub-agent "${r.agent}" ${head}.\nSummary: ${shortSubAgentSummary(r)}\n`;
 }
 
 // ---------------------------------------------------------------------------
@@ -754,6 +769,14 @@ export class SubAgentHost {
     const run = this.runs.find((r) => r.id === id);
     if (run?.status === "running") await this.procs.kill(run.procId);
     this.sweep();
+  }
+
+  /** Kill running spawned sub-agent processes by saved agent name. */
+  async killByAgentName(name: string): Promise<number> {
+    const targets = this.runs.filter((r) => r.status === "running" && r.agent === name);
+    await Promise.all(targets.map((r) => this.procs.kill(r.procId).catch(() => {})));
+    this.sweep();
+    return targets.length;
   }
 
   /** Call from the orchestrator's shutdown(). */

@@ -214,6 +214,10 @@ export class PermissionEngine {
   private readonly maxAudit: number;
   private readonly auditSink?: (entry: PermissionAuditEntry) => void;
   private readonly audit: PermissionAuditEntry[] = [];
+  /** Ephemeral session grants added by interactive approvals (not persisted). */
+  private readonly sessionRules: PermissionRule[] = [];
+  /** One-shot allow matches keyed by tool+detail. */
+  private readonly onceAllowKeys = new Set<string>();
 
   constructor(options: PermissionEngineOptions = {}) {
     this.config = options.config ?? null;
@@ -231,6 +235,20 @@ export class PermissionEngine {
 
   clearAudit(): void {
     this.audit.length = 0;
+  }
+
+  /** Grant a session-scoped rule (ephemeral). */
+  grantSessionRule(rule: PermissionRule): void {
+    this.sessionRules.push(rule);
+  }
+
+  /** Grant a one-shot allow for the exact request detail. */
+  grantOnceAllow(tool: string, detail: string): void {
+    this.onceAllowKeys.add(`${tool}\u0000${detail}`);
+  }
+
+  private onceKey(tool: string, detail: string): string {
+    return `${tool}\u0000${detail}`;
   }
 
   async authorize(req: PermissionRequest): Promise<PermissionDecision> {
@@ -292,8 +310,23 @@ export class PermissionEngine {
     if (denied.length > 0) {
       return deny(denied[0]?.reason ?? `denied by rule "${denied[0]?.match}"`);
     }
+    const sessionDenied = matchingRules(this.sessionRules, "deny", tool, detail);
+    if (sessionDenied.length > 0) {
+      return deny(sessionDenied[0]?.reason ?? `denied by session rule "${sessionDenied[0]?.match}"`);
+    }
     if (this.config?.denyTools?.includes(tool)) {
       return deny(`denied by config (${tool})`);
+    }
+
+    // ---- 3b. Session one-shot / session allow grants ----------------------
+    const onceKey = this.onceKey(tool, detail);
+    if (this.onceAllowKeys.has(onceKey)) {
+      this.onceAllowKeys.delete(onceKey);
+      return allow("allowed once for this session");
+    }
+    const sessionAllowed = matchingRules(this.sessionRules, "allow", tool, detail);
+    if (sessionAllowed.length > 0) {
+      return allow(sessionAllowed[0]?.reason ?? `allowed by session rule "${sessionAllowed[0]?.match}"`);
     }
 
     // ---- 4. Explicit ask rules --------------------------------------------
@@ -302,6 +335,13 @@ export class PermissionEngine {
       return this.approvalDecision(
         req,
         asked[0]?.reason ?? `needs approval by rule "${asked[0]?.match}"`,
+      );
+    }
+    const sessionAsked = matchingRules(this.sessionRules, "ask", tool, detail);
+    if (sessionAsked.length > 0) {
+      return this.approvalDecision(
+        req,
+        sessionAsked[0]?.reason ?? `needs approval by session rule "${sessionAsked[0]?.match}"`,
       );
     }
 
@@ -377,4 +417,24 @@ export async function loadPermissionConfig(localDir: string): Promise<Permission
     }
   }
   return null;
+}
+
+export async function savePermissionRule(localDir: string, rule: PermissionRule): Promise<void> {
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const dir = path.join(localDir, ".tensor");
+  const file = path.join(dir, "permissions.json");
+  let config: PermissionConfig = { rules: [] };
+  try {
+    const raw = await fs.readFile(file, "utf8");
+    const parsed = ConfigSchema.safeParse(JSON.parse(raw));
+    if (parsed.success) config = parsed.data;
+  } catch {
+    // start fresh
+  }
+  const rules = Array.isArray(config.rules) ? [...config.rules] : [];
+  const exists = rules.some((r) => r.match === rule.match && r.action === rule.action);
+  if (!exists) rules.push(rule);
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(file, JSON.stringify({ ...config, rules }, null, 2) + "\n", "utf8");
 }

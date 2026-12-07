@@ -39,7 +39,7 @@ export const Header = () => {
           backgroundColor="transparent"
           selectable={false}
         />
-        <text fg={t.inkFaint}>v0.5.0</text>
+        <text fg={t.inkFaint}>v0.5.2</text>
       </box>
       <box flexDirection="row" alignItems="center" gap={1}>
         {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithMouseEvents: OpenTUI renderables expose terminal focus and key events, not DOM roles or focus callbacks. */}
@@ -63,7 +63,7 @@ export const Header = () => {
         ) : (
           <>
             <text fg={t.inkFaint}>·</text>
-            <text fg={t.inkFaint}>Get started: /login  ·  /model  ·  /help</text>
+            <text fg={t.inkFaint}>Get started: /login · /model · /help</text>
           </>
         )}
       </box>

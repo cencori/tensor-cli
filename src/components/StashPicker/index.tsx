@@ -21,7 +21,6 @@ import {
   type StashSkill,
   type StashStore,
   saveStashStore,
-  skillFromDraft,
 } from "../../tools/stash";
 
 type View = "stashes" | "skills" | "add-skill" | "new-stash" | "new-skill";
@@ -54,10 +53,12 @@ const StashPicker = () => {
   const [fileIndex, setFileIndex] = useState(0);
   const [files, setFiles] = useState<SkillFile[]>([]);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [newSkillField, setNewSkillField] = useState<"name" | "body">("name");
 
   const listRef = useRef<ScrollBoxRenderable | null>(null);
   const stashNameRef = useRef<TextareaRenderable | null>(null);
-  const draftRef = useRef<TextareaRenderable | null>(null);
+  const skillNameRef = useRef<TextareaRenderable | null>(null);
+  const skillBodyRef = useRef<TextareaRenderable | null>(null);
 
   const stash: Stash | null = store.stashes[stashIndex] ?? null;
 
@@ -87,8 +88,18 @@ const StashPicker = () => {
   // Focus the editor when a typing view opens.
   useEffect(() => {
     if (view === "new-stash") stashNameRef.current?.focus();
-    if (view === "new-skill") draftRef.current?.focus();
+    if (view === "new-skill") {
+      setNewSkillField("name");
+      // Focus after state settles; next tick is enough in practice.
+      setTimeout(() => skillNameRef.current?.focus(), 0);
+    }
   }, [view]);
+
+  useEffect(() => {
+    if (view !== "new-skill") return;
+    if (newSkillField === "name") skillNameRef.current?.focus();
+    else skillBodyRef.current?.focus();
+  }, [view, newSkillField]);
 
   useEffect(() => {
     if (view === "add-skill") setFiles(listSkillFiles());
@@ -292,28 +303,37 @@ const StashPicker = () => {
 
   const saveDraft = useCallback(() => {
     if (!stash) return;
-    const result = skillFromDraft(draftRef.current?.plainText ?? "");
-    if (!result.ok) {
-      fail(result.error);
+    const name = (skillNameRef.current?.plainText ?? "").replace(/\s+/g, " ").trim();
+    const content = (skillBodyRef.current?.plainText ?? "").trim();
+    if (!name) {
+      fail("Give the skill a name.");
+      setNewSkillField("name");
+      return;
+    }
+    if (!content) {
+      fail("Paste or type the skill instructions in the body.");
+      setNewSkillField("body");
       return;
     }
     const added = addSkillToStash(store, stash.name, {
-      name: result.skill.name,
-      content: result.skill.content,
+      name,
+      content,
       source: "draft",
-      description: result.skill.description,
-      triggers: result.skill.triggers,
-      auto: result.skill.auto,
+      description: "",
+      triggers: [],
+      auto: true,
     });
     if (!added.ok) {
       fail(added.error);
       return;
     }
     commit(added.store);
-    draftRef.current?.setText("");
+    skillNameRef.current?.setText("");
+    skillBodyRef.current?.setText("");
+    setNewSkillField("name");
     setView("skills");
     setSkillIndex(Math.max(0, added.stash.skills.length - 1));
-    toast?.show(`Added "${result.skill.name}" to "${stash.name}"`, "success");
+    toast?.show(`Added "${name}" to "${stash.name}"`, "success");
   }, [stash, store, commit, fail, toast]);
 
   // List views: navigation plus their shortcuts. Typing views register their
@@ -420,13 +440,28 @@ const StashPicker = () => {
       commands: [
         { name: "stash_save_draft", run: saveDraft },
         { name: "stash_cancel_draft", run: back },
+        {
+          name: "stash_next_field",
+          run: () => setNewSkillField((f) => (f === "name" ? "body" : "name")),
+        },
+        {
+          name: "stash_name_next",
+          run: () => setNewSkillField("body"),
+        },
       ],
       bindings: [
         { key: "ctrl+s", cmd: "stash_save_draft" },
         { key: "escape", cmd: "stash_cancel_draft" },
+        { key: "tab", cmd: "stash_next_field" },
+        ...(newSkillField === "name"
+          ? [
+              { key: "return", cmd: "stash_name_next" },
+              { key: "enter", cmd: "stash_name_next" },
+            ]
+          : []),
       ],
     }),
-    [view, saveDraft, back],
+    [view, saveDraft, back, newSkillField],
   );
 
   const row = (key: string, label: string, detail: string | undefined, selected: boolean) => (
@@ -465,7 +500,7 @@ const StashPicker = () => {
           ? "↑↓ navigate · Enter add · P paste · N type · B back"
           : view === "new-stash"
             ? "Enter create · Esc back"
-            : "Ctrl+S save · Esc back";
+            : "Tab switch field · Ctrl+S save · Esc back";
 
   return (
     <box width="100%" paddingX={2} paddingBottom={1}>
@@ -500,18 +535,39 @@ const StashPicker = () => {
             </>
           ) : view === "new-skill" ? (
             <>
-              <text fg={t.inkMuted}>First line is the skill name. Everything after it is the instruction text.</text>
-              <textarea
-                ref={draftRef}
-                placeholder={"Skill name\n\nInstructions the agent should follow…"}
-                padding={1}
-                minHeight={4}
-                maxHeight={10}
-                wrapMode="word"
-                placeholderColor={t.inkFaint}
-                textColor={t.ink}
-                focusedTextColor={t.inkStrong}
-              />
+              <text fg={t.inkMuted}>Paste a title and the skill body, then save.</text>
+
+              <box flexDirection="column" gap={0}>
+                <text fg={newSkillField === "name" ? t.codeInk : t.inkFaint}>Name</text>
+                <textarea
+                  ref={skillNameRef}
+                  placeholder="Skill name (e.g. code-review)"
+                  padding={1}
+                  minHeight={1}
+                  maxHeight={2}
+                  wrapMode="word"
+                  placeholderColor={t.inkFaint}
+                  textColor={t.ink}
+                  focusedTextColor={t.inkStrong}
+                  onMouseUp={() => setNewSkillField("name")}
+                />
+              </box>
+
+              <box flexDirection="column" gap={0}>
+                <text fg={newSkillField === "body" ? t.codeInk : t.inkFaint}>Instructions</text>
+                <textarea
+                  ref={skillBodyRef}
+                  placeholder={"Paste the skill instructions here…"}
+                  padding={1}
+                  minHeight={5}
+                  maxHeight={10}
+                  wrapMode="word"
+                  placeholderColor={t.inkFaint}
+                  textColor={t.ink}
+                  focusedTextColor={t.inkStrong}
+                  onMouseUp={() => setNewSkillField("body")}
+                />
+              </box>
             </>
           ) : view === "stashes" ? (
             <scrollbox width="100%" height={listHeight(store.stashes.length)} ref={listRef}>

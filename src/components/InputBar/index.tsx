@@ -126,7 +126,10 @@ const index = ({
   const DOT = "●";
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-  const running = orchestrator.subagents.running()?.length ?? 0;
+  const { sessions } = useSessions() as SessionContextValue;
+  const { runningSessionIds } = useModels() as ModelContextValue;
+  const liveChildCount = sessions.filter((s: any) => s.parentId && (runningSessionIds ?? []).includes(s.id)).length;
+  const running = Math.max(orchestrator.subagents.running()?.length ?? 0, liveChildCount);
   const lspRunning = lspServers.filter((server) => server.running).length;
   const pct = contextPercent === null ? null : Math.round(contextPercent);
 

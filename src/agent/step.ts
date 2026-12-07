@@ -890,6 +890,118 @@ export function parseXmlToolCall(
   return parseXmlToolCalls(raw)[0] ?? null;
 }
 
+const isWordChar = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
+
+/**
+ * Find the first tool name that is followed by call-like syntax within a short
+ * window. A name that merely appears in prose ("I will read the file") is not
+ * followed by `args: {` / `(`, so it is ignored.
+ */
+function findCallLikeToolName(
+  text: string,
+  names: readonly string[],
+): { name: string; index: number } | null {
+  const lower = text.toLowerCase();
+  let best: { name: string; index: number } | null = null;
+  for (const name of names) {
+    let from = 0;
+    while (from < lower.length) {
+      const index = lower.indexOf(name, from);
+      if (index < 0) break;
+      from = index + name.length;
+      if (index > 0 && isWordChar(lower[index - 1] ?? "")) continue;
+      if (isWordChar(lower[index + name.length] ?? "")) continue;
+      const window = lower.slice(index + name.length, index + name.length + 100);
+      if (
+        /(?:"|'|`)?\s*(?:,|:)?\s*(?:args?|arguments|input|parameters|params)\b/.test(window) ||
+        /^\s*(?:\(|:\s*\{|\{)/.test(window) ||
+        /^\s*[^\n]{0,20}?"?\s*:\s*\{/.test(window)
+      ) {
+        if (!best || index < best.index) best = { name, index };
+        break;
+      }
+    }
+  }
+  return best;
+}
+
+/** Read the first JSON object after `searchFrom`, preferring an `args`-like key. */
+function extractToolArgs(text: string, searchFrom: number): Record<string, unknown> | null {
+  const base = Math.max(0, searchFrom - 20);
+  const tail = text.slice(base);
+  const key = /(?:"|'|`)?\b(?:args?|arguments|input|parameters|params)\b(?:"|'|`)?\s*[:=]\s*\{/i.exec(
+    tail,
+  );
+  const starts: number[] = [];
+  if (key) starts.push(base + key.index + key[0].length - 1);
+  const brace = text.indexOf("{", searchFrom);
+  if (brace >= 0) starts.push(brace);
+
+  for (const start of starts) {
+    const end = jsonValueEnd(text, start);
+    if (end <= start) continue;
+    try {
+      const value: unknown = JSON.parse(text.slice(start, end));
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return value as Record<string, unknown>;
+      }
+    } catch {
+      // Not valid JSON at this brace; try the next candidate.
+    }
+  }
+  return null;
+}
+
+/**
+ * Recover a tool call that an LLM wrote in a nonstandard, broken dialect that
+ * the structured parsers above do not recognise.
+ *
+ * Observed leaks include raw template tokens and a missing object prefix:
+ *
+ *   <|placeholder_no_186|>glob","args":{"pattern":"src/**\/*.ts"}}
+ *
+ * `preferredName` is used when Jev already classified the intended tool; it
+ * takes priority over the text scan so a preceding word that happens to be a
+ * tool name cannot hijack the call.
+ */
+export function recoverMalformedToolCall(
+  raw: string,
+  options: { toolNames?: readonly string[]; preferredName?: string | null } = {},
+): { name: string; args: Record<string, unknown> } | null {
+  const text = raw ?? "";
+  if (!text.trim()) return null;
+  const names = [
+    ...new Set(
+      (options.toolNames && options.toolNames.length > 0
+        ? options.toolNames
+        : [...VALID_TOOLS]
+      )
+        .map((name) => name.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (names.length === 0) return null;
+
+  const preferred = options.preferredName?.trim().toLowerCase();
+  let name = preferred && names.includes(preferred) ? preferred : null;
+  let nameAt = -1;
+  if (name) {
+    const match = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").exec(
+      text,
+    );
+    nameAt = match?.index ?? -1;
+  } else {
+    const found = findCallLikeToolName(text, names);
+    if (!found) return null;
+    name = found.name;
+    nameAt = found.index;
+  }
+
+  const args = extractToolArgs(text, nameAt >= 0 ? nameAt + name.length : 0);
+  if (!args) return null;
+  return { name, args };
+}
+
 /**
  * Classify a raw decision response.
  *

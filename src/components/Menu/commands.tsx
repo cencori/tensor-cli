@@ -1,6 +1,7 @@
 import type { useNavigate } from "react-router";
 import { type Effort, effortHelp, parseEffort } from "../../agent/effort";
 import { signOut } from "../../auth/session";
+import { toggleSessionFanout, isSessionFanoutEnabled } from "../../providers/session-fanout";
 import type { DialogContextValue } from "../../providers/DialogProvider";
 import type { UndoCommandResult } from "../../providers/ModelProvider";
 import type { ToastContextValue } from "../../providers/ToastProvider";
@@ -73,6 +74,7 @@ export type CommandContext = {
   refreshModels: () => Promise<void>;
   undoLastTurn: () => UndoCommandResult;
   redoLastTurn: () => UndoCommandResult;
+  requestCompaction: () => { ok: boolean; message: string };
 };
 
 /** Post a bot message for a command result and clear the prompt. */
@@ -297,14 +299,22 @@ const Commands: Command<CommandContext>[] = [
       ctx.toast?.show(result.message, result.ok ? "success" : "error");
     },
   },
-  /*
   {
     title: "Compact",
     value: "/compact",
-    description: "Summarize and compact context to free up tokens",
+    description: "Compact session context into a structured handoff summary",
     category: "session",
-    action: () => {},
+    aliases: ["/compaction"],
+    action: (ctx: CommandContext) => {
+      ctx.clearInputBar();
+      const result = ctx.requestCompaction();
+      if (result.ok) {
+        ctx.navig("/new-session", { replace: true });
+      }
+      ctx.toast?.show(result.message, result.ok ? "success" : "error");
+    },
   },
+  /*
   {
     title: "Export",
     value: "/export",
@@ -724,15 +734,12 @@ const Commands: Command<CommandContext>[] = [
     category: "context",
     action: async (ctx: CommandContext) => {
       ctx?.clearInputBar();
-      ctx?.mutateSessionMessages(
-        {
-          type: "bot",
-          msg: "Generating TENSOR.md",
-          model: ctx?.activeModel?.id,
-          id: ctx?.sessionMessages.length + 1,
-        },
-        "/init",
-      );
+      ctx?.mutateSessionMessages({
+        type: "user",
+        msg: "Scan this project and generate a TENSOR.md file with concrete, project-specific context (overview, key files, commands, conventions, and gotchas). Read the codebase first; do not guess.",
+        model: ctx?.activeModel?.id,
+        id: ctx?.sessionMessages.length + 1,
+      });
       ctx?.navig("/new-session", { replace: true });
     },
   },
@@ -807,6 +814,17 @@ const Commands: Command<CommandContext>[] = [
     action: (ctx: CommandContext) => {
       ctx.toggleAgentPicker();
       ctx?.clearInputBar();
+    },
+  },
+  {
+    title: "Toggle Session Fanout",
+    value: "/toggle-session-fanout",
+    description: "Enable or disable fan-out child sessions/sidebar",
+    category: "meta",
+    action: (ctx: CommandContext) => {
+      const enabled = toggleSessionFanout();
+      ctx.clearInputBar();
+      ctx?.toast?.show(enabled ? "Session fan-out enabled" : "Session fan-out disabled", "notification");
     },
   } /*
   {

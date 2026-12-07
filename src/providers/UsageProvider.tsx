@@ -110,10 +110,16 @@ const usageColor = (percent: number, t: ThemeTokens) =>
 
 const TokenRows = ({ tokens }: { tokens: SessionTokenUsage }) => {
   const t = useTheme();
+  const models = useModels();
+  const turnTokens = models?.turnTokens;
+  const provenance = turnTokens?.hasProviderUsage ? "provider-reported when available" : "estimated (provider usage unavailable)";
   return (
-    <text fg={t.inkMuted}>
-      {`${formatTokens(tokens.totalTokens)} tokens · ${formatTokens(tokens.inputTokens)} in · ${formatTokens(tokens.outputTokens)} out`}
-    </text>
+    <box flexDirection="column">
+      <text fg={t.inkMuted}>
+        {`${formatTokens(tokens.totalTokens)} tokens · ${formatTokens(tokens.inputTokens)} in · ${formatTokens(tokens.outputTokens)} out`}
+      </text>
+      <text fg={t.inkFaint}>{`Cost/token counts: ${provenance}.`}</text>
+    </box>
   );
 };
 
@@ -141,7 +147,7 @@ export const UsageModal = () => {
     useUsage();
   const t = useTheme();
   const authStatus = useAuthStatus();
-  const { tokenStats, contextUsed, contextLimit, contextPercent } =
+  const { tokenStats, contextUsed, contextLimit, contextPercent, sessionCharCount } =
     useModels() as ModelContextValue;
 
   useBindings(
@@ -261,21 +267,25 @@ export const UsageModal = () => {
             <text attributes={TextAttributes.BOLD} fg={t.inkStrong}>
               This session
             </text>
-            <text fg={t.inkMuted}>Context: {contextLabel}</text>
-            <text fg={t.inkMuted}>
-              {`${formatTokens(tokenStats.sessionInput)} input · ${formatTokens(tokenStats.sessionOutput)} output · ${tokenStats.requests} requests`}
-            </text>
-            {tokenStats.requests > 0 ? (
-              <text fg={t.inkMuted}>
-                {tokenStats.cachedRequests > 0
-                  ? `Cached input: ${formatTokens(tokenStats.sessionCachedInput)}${tokenStats.lastCacheHitRatio !== null
-                    ? ` · last step ${(tokenStats.lastCacheHitRatio * 100).toFixed(1)}%`
-                    : ""
-                  }`
-                  : `Cached input: unavailable (${tokenStats.lastUsageProvider || "this provider"
-                  } does not report it)`}
-              </text>
-            ) : null}
+            {tokenStats.requests > 0 || sessionCharCount > 0 ? (
+              <>
+                <text fg={t.inkMuted}>Context: {contextLabel}</text>
+                <text fg={t.inkMuted}>
+                  {`${formatTokens(tokenStats.sessionInput)} input · ${formatTokens(tokenStats.sessionOutput)} output · ${tokenStats.requests} requests`}
+                </text>
+                <text fg={t.inkMuted}>
+                  {tokenStats.cachedRequests > 0
+                    ? `Cached input: ${formatTokens(tokenStats.sessionCachedInput)}${tokenStats.lastCacheHitRatio !== null
+                      ? ` · last step ${(tokenStats.lastCacheHitRatio * 100).toFixed(1)}%`
+                      : ""}`
+                    : tokenStats.requests > 0
+                      ? `Cached input: unavailable (${tokenStats.lastUsageProvider || "this provider"} does not report it)`
+                      : "No requests in this session yet"}
+                </text>
+              </>
+            ) : (
+              <text fg={t.inkMuted}>No session activity yet.</text>
+            )}
           </box>
 
           <box flexDirection="column">

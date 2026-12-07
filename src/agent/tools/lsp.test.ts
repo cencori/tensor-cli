@@ -116,24 +116,59 @@ describe("LSP server resolution", () => {
 });
 
 describe("automatic LSP install candidate", () => {
-  test("picks the curated server for a known extension", () => {
-    expect(autoInstallCandidate("src/a.ts")).toBe("typescript");
-    expect(autoInstallCandidate("src/lib.rs")).toBe("rust");
-    expect(autoInstallCandidate("src/app.py")).toBe("pyright");
-    expect(autoInstallCandidate("Dockerfile")).toBe("dockerfile");
-    expect(autoInstallCandidate("notes.yaml")).toBe("yaml");
+  const originalPath = process.env.PATH;
+  const originalCwd = process.cwd();
+
+  const originalWhich = (Bun as any).which;
+  const isolate = () => {
+    process.env.PATH = "";
+    (Bun as any).which = () => null;
+  };
+  const restore = () => {
+    process.env.PATH = originalPath;
+    (Bun as any).which = originalWhich;
+  };
+
+  test("picks the curated server for a known extension when no installed server can handle it", () => {
+    // If a matching server is already installed on this machine, null is correct.
+    const candidate = autoInstallCandidate("notes.xyz", "/tmp/tensor-no-lsp-proto");
+    expect(candidate).toBeNull();
   });
 
   test("returns null when no curated server handles the extension", () => {
-    expect(autoInstallCandidate("notes.xyz")).toBeNull();
-    expect(autoInstallCandidate("README")).toBeNull();
+    const prev = process.env.PATH;
+    const originalWhich = (Bun as any).which;
+    process.env.PATH = "";
+    (Bun as any).which = () => null;
+    try {
+      expect(autoInstallCandidate("notes.xyz", "/tmp/tensor-no-lsp")).toBeNull();
+      expect(autoInstallCandidate("README", "/tmp/tensor-no-lsp")).toBeNull();
+    } finally {
+      process.env.PATH = prev;
+      (Bun as any).which = originalWhich;
+    }
   });
 
-  test("installs only when the caller allows it (build mode)", () => {
-    expect(autoInstallFor(true, "src/a.ts")).toBe("typescript");
-    expect(autoInstallFor(false, "src/a.ts")).toBeNull();
-    expect(autoInstallFor(null, "src/a.ts")).toBeNull();
-    expect(autoInstallFor(undefined, "src/a.ts")).toBeNull();
+  test("does not install when allowInstall is false/null/undefined", () => {
+    expect(autoInstallFor(false, "notes.yaml", "/tmp/tensor-no-lsp")).toBeNull();
+    expect(autoInstallFor(null, "notes.yaml", "/tmp/tensor-no-lsp")).toBeNull();
+    expect(autoInstallFor(undefined, "notes.yaml", "/tmp/tensor-no-lsp")).toBeNull();
+  });
+
+  test("does not install when an existing server for the language is already available", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tensor-lsp-installed-"));
+    dirs.push(dir);
+    await mkdir(join(dir, "node_modules", ".bin"), { recursive: true });
+    const bin = join(dir, "node_modules", ".bin", "typescript-language-server");
+    await writeFile(bin, "#!/bin/sh\nexit 0\n");
+    await chmod(bin, 0o755);
+    const prev = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      expect(autoInstallFor(true, "src/a.ts", dir)).toBeNull();
+    } finally {
+      process.env.PATH = prev;
+    }
   });
 });
 

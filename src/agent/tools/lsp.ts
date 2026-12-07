@@ -320,14 +320,24 @@ export function resolveLspServer(root: string, file: string): Resolution {
 
 /**
  * Curated server id to install when `file` has no working server. Null when the
- * extension has no catalog group, so Tensor never guesses an unrelated server.
+ * extension has no catalog group, or when an already-installed candidate can
+ * handle the file, so Tensor never reinstalls/replaces a working server.
  */
-export const autoInstallCandidate = (file: string): string | null => {
+export const autoInstallCandidate = (file: string, root = process.cwd()): string | null => {
   const ext =
     extname(file).toLowerCase() ||
     (basename(file).toLowerCase() === "dockerfile" ? ".dockerfile" : "");
   const group = SERVER_GROUPS.find((candidate) => candidate.extensions.includes(ext));
-  return group?.candidates[0]?.id ?? null;
+  if (!group) return null;
+  // Any already-installed candidate in this group can handle the file.
+  if (group.candidates.some((candidate) => commandExists(candidate.command, root))) return null;
+  // Defensive: an installed server from another group may also declare this extension.
+  for (const other of SERVER_GROUPS) {
+    if (other === group) continue;
+    if (!other.extensions.includes(ext)) continue;
+    if (other.candidates.some((candidate) => commandExists(candidate.command, root))) return null;
+  }
+  return group.candidates[0]?.id ?? null;
 };
 
 /**
@@ -338,7 +348,8 @@ export const autoInstallCandidate = (file: string): string | null => {
 export const autoInstallFor = (
   allowInstall: boolean | null | undefined,
   file: string,
-): string | null => (allowInstall ? autoInstallCandidate(file) : null);
+  root = process.cwd(),
+): string | null => (allowInstall ? autoInstallCandidate(file, root) : null);
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -1506,7 +1517,7 @@ export async function runLspTool(request: LspToolRequest): Promise<string> {
   if ("error" in resolution) {
     // The model has no separate install tool. In build mode, install the
     // curated server for this file and retry the same operation once.
-    const installId = autoInstallFor(request.allowInstall, file);
+    const installId = autoInstallFor(request.allowInstall, file, root);
     if (!installId) return resolution.error;
     const installed = await installLspServer({ query: installId, root });
     if (!installed.ok) return `${installed.message}\n${resolution.error}`;

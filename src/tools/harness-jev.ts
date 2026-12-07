@@ -116,6 +116,52 @@ export async function classifyNextTool(params: {
   }
 }
 
+// --- Intended tool-call detection ------------------------------------------
+
+/**
+ * Best-effort detection of a tool call that an LLM wrote in a nonstandard or
+ * broken dialect. The caller has already failed the deterministic parsers, so
+ * this only answers "did the reply intend to call a tool, and which one?".
+ *
+ * Returns `unavailable` when Jev cannot be reached; callers should then fall
+ * back to their existing nudge/retry path rather than guessing.
+ */
+export async function detectIntendedTool(
+  rawContent: string,
+  toolNames: readonly string[],
+): Promise<{ tool: string | null; confidence: number; unavailable: boolean }> {
+  const names = [...new Set(toolNames.map((name) => name.trim()).filter(Boolean))].slice(0, 40);
+  if (names.length === 0) return { tool: null, confidence: 0, unavailable: false };
+
+  const criteria: Record<string, string> = {
+    none: "A normal final answer, prose, or refusal with no intended tool invocation.",
+  };
+  for (const name of names) criteria[name] = `The reply intends to call the "${name}" tool.`;
+
+  try {
+    const res = await askJev({
+      state: truncate(rawContent, 2500),
+      model: "jev-latest",
+      questions: {
+        intended_tool: {
+          type: "choice",
+          instructions:
+            "The response below came from an LLM that can call tools. It may have written the call as broken/nonstandard markup, a raw template token, or malformed JSON. " +
+            "If the response clearly intends to invoke one of the listed tools, choose that tool even when the formatting is wrong. " +
+            "If it is a normal final answer with no intended tool call, choose none. Do not infer a tool from a passing mention.",
+          criteria,
+        },
+      },
+    });
+    const answer = res.answers.intended_tool;
+    const choice = answer?.choice;
+    const tool = choice && choice !== "none" && names.includes(choice) ? choice : null;
+    return { tool, confidence: answer?.confidence ?? 0, unavailable: false };
+  } catch {
+    return { tool: null, confidence: 0, unavailable: true };
+  }
+}
+
 // --- Malformed decision-output diagnosis ------------------------------------
 
 const MALFORMED_CRITERIA: Record<MalformedReason, string> = {

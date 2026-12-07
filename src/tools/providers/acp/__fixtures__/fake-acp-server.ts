@@ -81,6 +81,17 @@ const handle = (message: JsonRpcRequest): void => {
         });
         return;
       }
+      const params = (message.params ?? {}) as { mcpServers?: Array<{ name?: string }> };
+      const mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+      const hasTensorLsp = mcpServers.some((s) => s?.name === "tensor-lsp");
+      if (mode === "reject-mcp-any" && mcpServers.length > 0) {
+        write({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "MCP servers not supported" } });
+        return;
+      }
+      if (mode === "reject-tensor-lsp" && hasTensorLsp) {
+        write({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "tensor-lsp not supported" } });
+        return;
+      }
       const sessionId = "fake-session";
       sessionCount++;
       sessions.set(sessionId, { promptId: -1 });

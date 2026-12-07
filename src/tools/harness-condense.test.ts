@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import type { ChatMessage } from "../server/Models";
 import {
   buildSummaryMessage,
+  COMPACTION_MARKER,
   CONTEXT_SUMMARIES,
   condenseContext,
+  isCondensedSummary,
   planCondense,
 } from "./harness-condense";
 
@@ -106,5 +108,23 @@ describe("condenseContext", () => {
     // The target is half the limit, so a single pass leaves headroom and the
     // next step does not condense again.
     expect(planCondense(messages, limits)).toBeNull();
+  });
+
+  test("emits the compaction marker and a structured summary", async () => {
+    const messages = [msg("a".repeat(500)), msg("b".repeat(500)), msg("c".repeat(500))];
+    const events: string[] = [];
+    for await (const event of condenseContext({
+      messages,
+      limits: { maxMessages: 10, maxChars: 1_000, keepChars: 500 },
+      chat: async () => "### Goal\\n- g",
+      heavyMeta: new WeakMap(),
+      executedReads: new Set<string>(),
+    })) {
+      events.push(event.delta);
+    }
+    const out = events.join("");
+    expect(out).toContain(COMPACTION_MARKER);
+    expect(out).toContain("### Goal");
+    expect(isCondensedSummary(messages[0]!)).toBe(true);
   });
 });

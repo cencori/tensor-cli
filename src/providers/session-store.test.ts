@@ -369,3 +369,45 @@ describe("stored message cap and title fallback", () => {
     expect(fallbackSessionTitle([], "New session")).toBe("New session");
   });
 });
+
+describe("compaction metadata normalization", () => {
+  test("preserves optional compaction metadata", () => {
+    const session = normalizeStoredSession({
+      id: "c1",
+      messages: [{ id: 1, type: "bot", msg: "**Context compacted**\n\n### Goal\n- g" }],
+      compaction: { at: 123, summaryMessageId: 1, keptRecentVisible: 2 },
+    });
+    expect(session?.compaction).toEqual({ at: 123, summaryMessageId: 1, keptRecentVisible: 2 });
+  });
+
+  test("drops invalid compaction metadata", () => {
+    const session = normalizeStoredSession({
+      id: "c2",
+      messages: [{ id: 1, type: "user", msg: "hi" }],
+      compaction: { at: "nope" },
+    });
+    expect(session?.compaction).toBeUndefined();
+  });
+});
+
+describe("fan-out session fields", () => {
+  test("normalizes and preserves child/worktree/pending approval/sidebar fields", () => {
+    const session = normalizeStoredSession({
+      id: "child1",
+      parentId: "parent1",
+      title: "child",
+      state: "waiting_for_approval",
+      pendingApproval: { summary: "Allow command?" },
+      worktree: { path: "/tmp/wt", branch: "tensor/child1" },
+      sidebarOpen: false,
+      messages: [{ id: 1, type: "user", msg: "hi" }],
+      updatedAt: 10,
+      createdAt: 1,
+    });
+    expect(session?.parentId).toBe("parent1");
+    expect(session?.state).toBe("waiting_for_approval");
+    expect(session?.pendingApproval?.summary).toBe("Allow command?");
+    expect(session?.worktree).toEqual({ path: "/tmp/wt", branch: "tensor/child1" });
+    expect(session?.sidebarOpen).toBe(false);
+  });
+});

@@ -23,6 +23,7 @@ beforeEach(() => {
   shutdownAntigravityAcp();
   delete process.env.FAKE_ACP_NO_DELETE;
   delete process.env.FAKE_ACP_DELETE_LOG;
+  delete process.env.FAKE_ACP_MODE;
   process.env.TENSOR_ANTIGRAVITY_ACP_COMMAND = JSON.stringify([process.execPath, fixture]);
 });
 
@@ -30,6 +31,7 @@ afterEach(() => {
   shutdownAntigravityAcp();
   delete process.env.FAKE_ACP_NO_DELETE;
   delete process.env.FAKE_ACP_DELETE_LOG;
+  delete process.env.FAKE_ACP_MODE;
   if (originalCommand === undefined) delete process.env.TENSOR_ANTIGRAVITY_ACP_COMMAND;
   else process.env.TENSOR_ANTIGRAVITY_ACP_COMMAND = originalCommand;
 });
@@ -122,6 +124,19 @@ describe("ACP request pacing", () => {
 });
 
 describe("ACP text backend", () => {
+  test("warns when session/new degrades MCP config", async () => {
+    process.env.FAKE_ACP_MODE = "reject-tensor-lsp";
+    shutdownAntigravityAcp();
+    const text = await callAntigravityAcp({
+      cwd: process.cwd(),
+      modelId: "gemini-3.8-flash-high",
+      messages: [{ role: "user", content: "Say hello." }],
+    });
+    expect(text).toContain("Hello world");
+    expect(text).toMatch(/MCP|LSP bridge|degraded MCP config/);
+    delete process.env.FAKE_ACP_MODE;
+  }, 20_000);
+
   test("allows reads, rejects commands, and streams chunks", async () => {
     const deltas: string[] = [];
     for await (const delta of streamAntigravityAcp({
@@ -131,7 +146,8 @@ describe("ACP text backend", () => {
     })) {
       deltas.push(delta);
     }
-    expect(deltas).toEqual(["Hello", " world"]);
+    expect(deltas.join("")).toContain("Hello world");
+    expect(deltas.join("")).toContain("[ACP permission] Denied execute action for safety");
   }, 20_000);
 
   test("collects a non-streaming response", async () => {
@@ -140,7 +156,8 @@ describe("ACP text backend", () => {
       modelId: "antigravity-gemini-3.8-flash-high",
       messages: [{ role: "user", content: "Say hello." }],
     });
-    expect(text).toBe("Hello world");
+    expect(text).toContain("Hello world");
+    expect(text).toContain("[ACP permission] Denied execute action for safety");
   }, 20_000);
 
   test("stops on an exhausted-subscription notice instead of hanging", async () => {

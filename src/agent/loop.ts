@@ -37,7 +37,9 @@ import {
   type ToolCallStatus,
   type ToolLoopState,
   type ToolName,
+  DEBUG_TRACE,
 } from "../tools/harness-core";
+import { detectIntendedTool } from "../tools/harness-jev";
 import {
   detectInvokeIntent,
   formatFinished,
@@ -63,7 +65,7 @@ import {
 import type { PermissionDecision, PermissionRequest } from "./policy/permissions";
 import { isReadOnlyShellCommand } from "./policy/read-only-shell";
 import { STEERING_LABEL, steeringNotice } from "./steering";
-import { parseXmlToolCalls } from "./step";
+import { parseXmlToolCalls, recoverMalformedToolCall } from "./step";
 import { callSignature, type GuardAfter, ToolCallGuard } from "./tool-call-guard";
 import { type ExecuteResult, executeBuiltinTool } from "./tools/execute";
 import { lintDiagnosticsForFile } from "./tools/lint";
@@ -159,6 +161,8 @@ export interface LoopHost {
   }>;
 
   markRepoMapDirty(): void;
+  /** Manual /compaction request from UI; consume once. */
+  consumeCompactionRequest?(): boolean;
   captureSnapshot(filePath: string, displayPath: string): unknown;
   recordMutationDiff(callId: number, snap: unknown): void;
   captureShellSnapshot?(command: string): unknown;
@@ -442,6 +446,48 @@ const textToolResult = (name: string, text: string, label?: string): ChatMessage
   content: `[Tool Output — ${label ?? name}]:\n${text}`,
 });
 
+/**
+ * Cheap gate before asking Jev: only replies that carry tool-call-ish syntax
+ * are worth a network round trip. Normal final answers skip this entirely.
+ */
+function looksLikeUnparsedToolCall(text: string, toolNames: readonly string[]): boolean {
+  const raw = text ?? "";
+  if (!raw.trim()) return false;
+  if (hasPseudoToolCall(raw)) return true;
+  const lower = raw.toLowerCase();
+  const mentionsTool = toolNames.some((name) => lower.includes(name.toLowerCase()));
+  if (!mentionsTool) return false;
+  return (
+    /(?:"|')?\b(?:args?|arguments|input|parameters|params)\b(?:"|')?\s*[:=]\s*\{/i.test(raw) ||
+    /<\|[^|\n]{1,60}\|>/.test(raw) ||
+    /"?tool(?:_call|_use)?"?\s*[:=]/i.test(raw)
+  );
+}
+
+/**
+ * Recover an unparsed tool call from a model reply.
+ *
+ * The deterministic scan runs first (no network). If it cannot find a call but
+ * the text still looks like one, Jev classifies the intended tool and the scan
+ * runs again with that name pinned, so a preceding word that happens to be a
+ * tool name cannot hijack the result.
+ */
+async function recoverUnparsedToolCalls(
+  text: string,
+  toolNames: readonly string[],
+): Promise<Array<{ name: string; args: Record<string, unknown> }>> {
+  if (!looksLikeUnparsedToolCall(text, toolNames)) return [];
+  const local = recoverMalformedToolCall(text, { toolNames });
+  if (local) return [local];
+  const detected = await detectIntendedTool(text, toolNames);
+  if (!detected.tool) return [];
+  const recovered = recoverMalformedToolCall(text, {
+    toolNames,
+    preferredName: detected.tool,
+  });
+  return recovered ? [recovered] : [];
+}
+
 /** Build the compact protocol prompt used by text-only providers. */
 export function buildTextToolPrompt(tools: NativeToolDefinition[], planMode = false): string {
   const list = tools
@@ -587,6 +633,7 @@ export async function* runToolLoop(
     hasAgents: canDelegate,
     allowWebSearch: !host.noWeb,
   });
+  const toolNames = tools.map((tool) => tool.function.name);
 
   const systemPrompt = textOnly
     ? buildTextToolPrompt(tools, ctx.isPlanMode)
@@ -1197,6 +1244,10 @@ export async function* runToolLoop(
     // Batch compaction only: pay the summariser when the transcript crosses
     // its watermark, instead of dropping one oldest message every step. That
     // is the only operation allowed to change early history.
+    const forceCompaction = host.consumeCompactionRequest?.() ?? false;
+    if (forceCompaction) {
+      yield { delta: "+ Compacting context...\n" };
+    }
     yield* condenseContext({
       messages: ctx.contextMessages,
       limits: contextLimits(ctx),
@@ -1204,6 +1255,7 @@ export async function* runToolLoop(
         (await host.routedChat(decisionModelId, messages, 0.2, maxTokens)).content,
       heavyMeta: state.heavyMeta,
       executedReads: state.executedReads,
+      force: forceCompaction,
     });
     host.noteContextTokens?.(ctx.contextMessages);
 
@@ -1262,12 +1314,25 @@ export async function* runToolLoop(
       // A text-only provider may emit one JSON call or a whole XML block with
       // several calls. Execute every call it produced, not just the first.
       const textCall = parseTextToolCall(text);
-      const parsed = textCall ? [textCall] : parseXmlToolCalls(text);
+      let parsed = textCall ? [textCall] : parseXmlToolCalls(text);
+      if (parsed.length === 0) {
+        // Some models leak a broken/template token dialect instead of the
+        // strict JSON protocol. Recover the intended call deterministically,
+        // then fall back to Jev detection instead of printing markup as the
+        // final answer.
+        const recoveredCalls = await recoverUnparsedToolCalls(text, toolNames);
+        if (recoveredCalls.length > 0) {
+          if (DEBUG_TRACE) {
+            console.error(`[tool-recovery] recovered ${recoveredCalls.map((c) => c.name).join(",")} from text-only reply`);
+          }
+          parsed = recoveredCalls;
+        }
+      }
       if (parsed.length === 0) {
         // A reply that names no call is the final answer. Strip any call markup
         // first: a dialect the parser does not know must still not be printed.
         const answer = stripToolCallMarkup(text);
-        if (answer.trim() === "" && hasPseudoToolCall(text) && malformedNudges < 2) {
+        if (looksLikeUnparsedToolCall(text, toolNames) && malformedNudges < 2) {
           malformedNudges++;
           ctx.contextMessages.push({ role: "assistant", content: text });
           ctx.contextMessages.push({ role: "user", content: MALFORMED_TOOL_CALL_NOTE });
@@ -1359,6 +1424,20 @@ export async function* runToolLoop(
             function: { name: call.name, arguments: JSON.stringify(call.args) },
           }));
           visibleReply = stripToolCallMarkup(reply.content);
+        } else {
+          const recoveredCalls = await recoverUnparsedToolCalls(reply.content, toolNames);
+          if (recoveredCalls.length > 0) {
+            if (DEBUG_TRACE) {
+              console.error(`[tool-recovery] recovered ${recoveredCalls.map((c) => c.name).join(",")} from native reply`);
+            }
+            malformedRecovery = true;
+            reply.toolCalls = recoveredCalls.map((call, index) => ({
+              id: `recovered_${step}_${callSeq + 1 + index}`,
+              type: "function" as const,
+              function: { name: call.name, arguments: JSON.stringify(call.args) },
+            }));
+            visibleReply = proseBeforeToolCall(reply.content) || stripToolCallMarkup(reply.content);
+          }
         }
       }
     }
@@ -1387,7 +1466,7 @@ export async function* runToolLoop(
       // Final answer: never show or re-feed call markup that the parser missed.
       const raw = reply.content ?? "";
       const answer = stripToolCallMarkup(raw);
-      if (answer.trim() === "" && hasPseudoToolCall(raw) && malformedNudges < 2) {
+      if (looksLikeUnparsedToolCall(raw, toolNames) && malformedNudges < 2) {
         malformedNudges++;
         ctx.contextMessages.push({
           role: "assistant",

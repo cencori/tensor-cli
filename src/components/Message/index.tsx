@@ -21,6 +21,10 @@ export type MessageType = {
   /** Isolated handoff bubble message - visible in transcript, excluded from normal model context. */
   handoffBubbleId?: string;
   handoffBubbleSource?: string;
+  /** Internal placeholder to keep session transcript state populated; never rendered. */
+  hidden?: boolean;
+  /** Visible in transcript but excluded from model context (e.g. compacted history). */
+  excludeFromContext?: boolean;
 };
 
 /** Reports start collapsed; clicking the block toggles the full text. */
@@ -328,7 +332,8 @@ const NoteAside = ({
   />
 );
 
-const Index = ({ msg, type, attachments }: MessageType) => {
+const Index = ({ msg, type, attachments, hidden }: MessageType) => {
+  if (hidden) return null;
   const { currentTheme: t } = useThemePicker();
   const { isMinimalist } = useMinimalist();
   const syntaxStyle = useMemo(() => buildSyntaxStyle(t), [t]);

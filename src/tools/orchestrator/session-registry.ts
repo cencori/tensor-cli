@@ -59,6 +59,10 @@ export class SessionRegistry<T> {
     return [...this.entries.keys()];
   }
 
+  values(): T[] {
+    return [...this.entries.values()].map((e) => e.session);
+  }
+
   entriesInOrder(): SessionRegistryEntry<T>[] {
     return [...this.entries.values()].sort(
       (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),

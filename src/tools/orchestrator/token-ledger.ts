@@ -60,6 +60,10 @@ export type EstimatedTokens = {
   cachedRequests: number;
   /** Requests whose provider did not report cached tokens. */
   cachedUnavailableRequests: number;
+  /** True when session totals include at least some provider-reported usage. */
+  hasProviderUsage: boolean;
+  /** True when all requests in session had provider-reported usage. */
+  allProviderUsage: boolean;
   totalUsedContext: number;
 };
 
@@ -70,8 +74,17 @@ export interface TokenLedgerHost {
   totalUsedContext(): number;
 }
 
+export type TokenCountableMessage = {
+  content?: unknown;
+  mediaParts?: unknown[];
+  tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
+  thinking?: Array<{ thinking?: string; text?: string; signature?: string; data?: string; type?: string }>;
+  name?: string;
+  tool_call_id?: string;
+};
+
 export function estimateMessagesTokens(
-  messages: readonly { content?: unknown; mediaParts?: unknown[] }[],
+  messages: readonly TokenCountableMessage[],
 ): number {
   let textTokens = 0;
   let media = 0;
@@ -86,7 +99,23 @@ export function estimateMessagesTokens(
       }
     }
     if (Array.isArray(m.mediaParts)) media += m.mediaParts.length;
+    if (Array.isArray(m.tool_calls)) {
+      for (const call of m.tool_calls) {
+        textTokens += estimateTextTokens(call?.function?.name ?? "");
+        textTokens += estimateTextTokens(call?.function?.arguments ?? "");
+        textTokens += 6; // per-tool-call structural overhead
+      }
+    }
+    if (Array.isArray(m.thinking)) {
+      for (const block of m.thinking) {
+        textTokens += estimateTextTokens(block?.thinking ?? block?.text ?? block?.data ?? "");
+        textTokens += estimateTextTokens(block?.signature ?? "");
+      }
+    }
+    if (typeof m.name === "string") textTokens += estimateTextTokens(m.name);
+    if (typeof m.tool_call_id === "string") textTokens += estimateTextTokens(m.tool_call_id);
   }
+  // Slightly conservative overhead for role/formatting/wrappers.
   return textTokens + media * MEDIA_PART_TOKENS + messages.length * MESSAGE_OVERHEAD_TOKENS;
 }
 
@@ -103,7 +132,7 @@ export class TokenLedger {
 
   constructor(private readonly host: TokenLedgerHost) {}
 
-  recordRequest(messages: readonly { content?: unknown; mediaParts?: unknown[] }[]): void {
+  recordRequest(messages: readonly TokenCountableMessage[]): void {
     const tokens = estimateMessagesTokens(messages);
     this.stats.lastRequest = tokens;
     this.stats.lastOutput = 0;
@@ -202,6 +231,8 @@ export class TokenLedger {
       sessionCachedInput: s.sessionCachedInput,
       cachedRequests: s.cachedRequests,
       cachedUnavailableRequests: s.cachedUnavailableRequests,
+      hasProviderUsage: s.requests > 0 && s.cachedUnavailableRequests < s.requests,
+      allProviderUsage: s.requests > 0 && s.cachedUnavailableRequests === 0 && (s.cachedRequests > 0 || s.lastUsageProvider !== ""),
       totalUsedContext: this.host.totalUsedContext(),
     };
   }

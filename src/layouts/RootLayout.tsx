@@ -1,6 +1,7 @@
 import { KeymapProvider } from "@opentui/keymap/react";
 import { Outlet } from "react-router";
 import SessionTabs from "../components/SessionTabs";
+import SessionSidebar from "../components/SessionSidebar";
 import { keymap } from "../index";
 import ClipboardProvider from "../providers/ClipboardProvider";
 import DialogProvider from "../providers/DialogProvider";
@@ -15,12 +16,14 @@ import SubAgentsProvider from "../providers/SubAgentsProvider";
 import ThemePickerProvider from "../providers/ThemePickerProvider";
 import ToastProvider from "../providers/ToastProvider";
 import UsageProvider from "../providers/UsageProvider";
+import { PermissionProvider, PermissionPrompt } from "../providers/PermissionProvider";
 
 const index = () => {
   return (
     <KeymapProvider keymap={keymap}>
       <MinimalistProvider>
         <ThemePickerProvider>
+          <PermissionProvider>
           <UsageProvider>
             <SubAgentsProvider>
               <LspProvider>
@@ -32,11 +35,15 @@ const index = () => {
                           <HelpProvider>
                             <ClipboardProvider>
                               <DialogProvider>
-                                <box flexDirection="column" height="100%" width="100%">
-                                  <SessionTabs />
-                                  <box flexGrow={1} width="100%">
-                                    <Outlet />
+                                <box flexDirection="row" height="100%" width="100%">
+                                  <box flexDirection="column" flexGrow={1} height="100%">
+                                    <SessionTabs />
+                                    <box flexGrow={1} width="100%">
+                                      <Outlet />
+                                    </box>
+                                    <PermissionPrompt />
                                   </box>
+                                  <SessionSidebar />
                                 </box>
                               </DialogProvider>
                             </ClipboardProvider>
@@ -49,6 +56,7 @@ const index = () => {
               </LspProvider>
             </SubAgentsProvider>
           </UsageProvider>
+          </PermissionProvider>
         </ThemePickerProvider>
       </MinimalistProvider>
     </KeymapProvider>

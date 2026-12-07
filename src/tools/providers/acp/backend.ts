@@ -481,7 +481,7 @@ function pushAcpToolMarker(
   );
 }
 
-function tensorMcpToAcpServers(cwd: string): McpServer[] {
+export function tensorMcpToAcpServers(cwd: string): McpServer[] {
   const servers: McpServer[] = [];
   try {
     const config = loadMcpConfig();
@@ -515,12 +515,22 @@ function tensorMcpToAcpServers(cwd: string): McpServer[] {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const script = path.resolve(here, "../../tensor-lsp-mcp-server.ts");
-    if (existsSync(script)) {
+    const hasTensorLsp = servers.some((s) => (s as { name?: string }).name === "tensor-lsp");
+    if (!hasTensorLsp && existsSync(script)) {
+      const env: Array<{ name: string; value: string }> = [];
+      for (const [name, value] of Object.entries(process.env)) {
+        if (typeof value === "string") env.push({ name, value });
+      }
+      // Ensure the bridge resolves files against the session workspace.
+      const rootIdx = env.findIndex((e) => e.name === "TENSOR_LSP_ROOT");
+      if (rootIdx >= 0) env[rootIdx] = { name: "TENSOR_LSP_ROOT", value: cwd };
+      else env.push({ name: "TENSOR_LSP_ROOT", value: cwd });
+
       servers.push({
         name: "tensor-lsp",
         command: process.execPath,
         args: ["run", script],
-        env: [{ name: "TENSOR_LSP_ROOT", value: cwd }],
+        env,
       } as McpServer);
     }
   } catch {
@@ -557,6 +567,12 @@ class AcpHost {
   private sessionId: string | null = null;
   private sessionModel: string | null = null;
   private persistent = false;
+  /** One-time warning when session/new had to degrade MCP server config. */
+  private pendingMcpNotice: string | null = null;
+  /** Optional interactive permission handler (TUI). Return true to allow. */
+  public permissionHandler:
+    | ((req: { kind?: string | null; title?: string | null; toolName?: string | null; rawInput?: unknown }) => Promise<boolean>)
+    | null = null;
   /** Monotonic tool marker id counter across prompts in this host. */
   private toolSeqCounter = 0;
 
@@ -700,15 +716,39 @@ class AcpHost {
       },
       requestPermission: async (params) => {
         // Read-only tools are safe and make the backend more useful. Everything
-        // that can mutate the workspace, run code, or switch modes is refused.
+        // that can mutate the workspace, run code, or switch modes is refused by default.
         const kind = params.toolCall.kind;
         const readOnly = kind === "read" || kind === "search" || kind === "think";
-        const allow = readOnly
-          ? (params.options.find((option) => option.kind === "allow_once") ??
-            params.options.find((option) => option.kind === "allow_always"))
+        const allowOption =
+          params.options.find((option) => option.kind === "allow_once") ??
+          params.options.find((option) => option.kind === "allow_always");
+        if (readOnly && allowOption) {
+          return { outcome: { outcome: "selected", optionId: allowOption.optionId } };
+        }
+
+        const sessionId = isRecord(params) && typeof (params as { sessionId?: unknown }).sessionId === "string"
+          ? String((params as { sessionId?: unknown }).sessionId)
           : undefined;
-        if (allow) {
-          return { outcome: { outcome: "selected", optionId: allow.optionId } };
+        const sink = sessionId ? this.sinks.get(sessionId) : undefined;
+
+        if (!readOnly && this.permissionHandler && allowOption) {
+          try {
+            const approved = await this.permissionHandler({
+              kind,
+              title: (params.toolCall as { title?: string | null }).title ?? null,
+              toolName: (params.toolCall as { name?: string | null }).name ?? null,
+              rawInput: (params.toolCall as { rawInput?: unknown }).rawInput,
+            });
+            if (approved) {
+              return { outcome: { outcome: "selected", optionId: allowOption.optionId } };
+            }
+          } catch {
+            // Fall through to deny.
+          }
+        }
+
+        if (sink && !readOnly) {
+          sink.queue.push(`\n[ACP permission] Denied ${kind ?? "unknown"} action for safety (read/search/think only).\n`);
         }
         const reject =
           params.options.find((option) => option.kind === "reject_once") ??
@@ -880,30 +920,50 @@ class AcpHost {
     const connection = await this.connectionOrThrow();
     let response: unknown;
     const mcpServers = tensorMcpToAcpServers(cwd);
-    try {
-      response = await timeoutAfter(
-        connection.newSession({ cwd, mcpServers }),
-        connectTimeoutMs(this.config),
-        `${this.config.label} ACP session/new timed out`,
-      );
-    } catch (error) {
-      if (mcpServers.length > 0) {
-        try {
-          response = await timeoutAfter(
-            connection.newSession({ cwd, mcpServers: [] }),
-            connectTimeoutMs(this.config),
-            `${this.config.label} ACP session/new timed out`,
-          );
-        } catch {
+    const withoutTensorLsp = mcpServers.filter((s) => (s as { name?: string }).name !== "tensor-lsp");
+    const attempts: McpServer[][] = [mcpServers];
+    if (withoutTensorLsp.length !== mcpServers.length && withoutTensorLsp.length > 0) {
+      attempts.push(withoutTensorLsp);
+    }
+    if (mcpServers.length > 0) attempts.push([]);
+
+    let lastError: unknown;
+    for (let i = 0; i < attempts.length; i++) {
+      const servers = attempts[i]!;
+      try {
+        response = await timeoutAfter(
+          connection.newSession({ cwd, mcpServers: servers }),
+          connectTimeoutMs(this.config),
+          `${this.config.label} ACP session/new timed out`,
+        );
+        lastError = undefined;
+        if (i > 0) {
+          const hadTensorLsp = mcpServers.some((s) => (s as { name?: string }).name === "tensor-lsp");
+          const keptTensorLsp = servers.some((s) => (s as { name?: string }).name === "tensor-lsp");
+          if (mcpServers.length > 0 && servers.length === 0) {
+            this.pendingMcpNotice = `[ACP] ${this.config.label}: session started without MCP/LSP bridges (session/new rejected MCP config).`;
+          } else if (hadTensorLsp && !keptTensorLsp) {
+            this.pendingMcpNotice = `[ACP] ${this.config.label}: session started without Tensor LSP bridge (session/new rejected MCP config); other MCP servers may still be available.`;
+          } else {
+            this.pendingMcpNotice = `[ACP] ${this.config.label}: session started with degraded MCP config after session/new fallback.`;
+          }
+        }
+        break;
+      } catch (error) {
+        lastError = error;
+        // If the full MCP set failed, try degraded sets before giving up.
+        const hasMore = i < attempts.length - 1;
+        if (!hasMore) {
           const failure = await this.describe(error, "session/new");
           if (error instanceof Error && error.name === "TimeoutError") this.dispose();
           throw failure;
         }
-      } else {
-        const failure = await this.describe(error, "session/new");
-        if (error instanceof Error && error.name === "TimeoutError") this.dispose();
-        throw failure;
       }
+    }
+    if (lastError) {
+      const failure = await this.describe(lastError, "session/new");
+      if (lastError instanceof Error && lastError.name === "TimeoutError") this.dispose();
+      throw failure;
     }
     const sessionId = asString((response as { sessionId?: unknown })?.sessionId);
     if (!sessionId) throw new Error(`${this.config.label} ACP did not return a session id`);
@@ -1037,6 +1097,11 @@ class AcpHost {
     });
     this.activePrompts += 1;
 
+    if (this.pendingMcpNotice) {
+      yield `\n${this.pendingMcpNotice}\n`;
+      this.pendingMcpNotice = null;
+    }
+
     let aborted = false;
     let timedOut = false;
     let finished = false;
@@ -1148,6 +1213,22 @@ function ensureExitHook(): void {
   });
 }
 
+type AcpPermissionHandler = (req: { kind?: string | null; title?: string | null; toolName?: string | null; rawInput?: unknown }) => Promise<boolean>;
+const permissionHandlers = new Map<string, AcpPermissionHandler | null>();
+let defaultAcpPermissionHandler: AcpPermissionHandler | null | undefined = undefined;
+
+export function setAcpPermissionHandler(key: string, handler: AcpPermissionHandler | null): void {
+  if (key === "*") {
+    defaultAcpPermissionHandler = handler;
+    for (const host of hosts.values()) (host as any).permissionHandler = handler;
+    return;
+  }
+  permissionHandlers.set(key, handler);
+  for (const host of hosts.values()) {
+    if ((host as any).config?.key === key) (host as any).permissionHandler = handler;
+  }
+}
+
 function getHost(config: AcpBackendConfig, cwd: string): AcpHost {
   ensureExitHook();
   const command = parseCommand(config.command());
@@ -1157,6 +1238,8 @@ function getHost(config: AcpBackendConfig, cwd: string): AcpHost {
     host = new AcpHost(config, command);
     hosts.set(key, host);
   }
+  const handler = permissionHandlers.has(config.key) ? permissionHandlers.get(config.key) : defaultAcpPermissionHandler;
+  if (handler !== undefined) host.permissionHandler = handler ?? null;
   return host;
 }
 
@@ -1226,6 +1309,44 @@ export interface AcpCallOptions {
   onElicitation?: AcpElicitationHandler;
 }
 
+const ACP_RETRY_ATTEMPTS = 3;
+
+const isAcpQuotaOrLimitError = (err: unknown): boolean => {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /quota|rate.?limit|usage (?:limit|exhausted)|credit|billing|payment|plan limit|insufficient|exceeded|too many requests|session (?:limit|exhausted|expired)|concurrency.?limit|capacity|no quota|out of (?:credits|quota)/i.test(
+    msg,
+  );
+};
+
+const isRetryableAcpConnectionError = (err: unknown): boolean => {
+  if (optionsSignalAborted(err)) return false;
+  if (isAcpQuotaOrLimitError(err)) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /timed out|timeout|connection closed|closed|econnreset|econnrefused|epipe|socket hang up|terminated|killed|exit|spawn|enoent|transport/i.test(
+    msg,
+  );
+};
+
+const optionsSignalAborted = (err: unknown): boolean => {
+  if (err instanceof Error && err.name === "AbortError") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /aborted/i.test(msg);
+};
+
+const waitAcpRetry = async (attempt: number): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, 400 * attempt));
+};
+
+function dropHost(config: AcpBackendConfig, cwd: string): void {
+  const command = parseCommand(config.command());
+  const key = `${config.key}\u0000${cwd}\u0000${command.join("\u0001")}`;
+  const host = hosts.get(key);
+  if (host) {
+    host.dispose();
+    hosts.delete(key);
+  }
+}
+
 /**
  * Stream one text-only completion through an ACP adapter.
  *
@@ -1239,44 +1360,77 @@ export async function* streamAcp(
   config: AcpBackendConfig,
   options: AcpCallOptions,
 ): AsyncGenerator<string, void, unknown> {
-  const host = getHost(config, options.cwd);
+  let attempt = 0;
+  for (;;) {
+    attempt += 1;
+    const host = getHost(config, options.cwd);
+    let yielded = false;
 
-  if (!options.reuseSession) {
-    const { sessionId } = await host.createSession(options.cwd, options.modelId);
     try {
-      yield* host.streamPrompt(
-        sessionId,
-        flattenAcpMessages(options.messages),
-        options.signal,
-        options.onToolDiff,
-        options.onElicitation,
-      );
-    } finally {
-      await host.deleteSession(sessionId);
-    }
-    return;
-  }
+      if (!options.reuseSession) {
+        const { sessionId } = await host.createSession(options.cwd, options.modelId);
+        try {
+          for await (const delta of host.streamPrompt(
+            sessionId,
+            flattenAcpMessages(options.messages),
+            options.signal,
+            options.onToolDiff,
+            options.onElicitation,
+          )) {
+            yielded = true;
+            yield delta;
+          }
+        } finally {
+          await host.deleteSession(sessionId).catch(() => {});
+        }
+        return;
+      }
 
-  const prepared = await host.preparePrompt(options.cwd, options.modelId, options.messages);
-  if (!prepared?.text) return;
+      const prepared = await host.preparePrompt(options.cwd, options.modelId, options.messages);
+      if (!prepared?.text) return;
 
-  let output = "";
-  try {
-    for await (const delta of host.streamPrompt(
-      prepared.sessionId,
-      prepared.text,
-      options.signal,
-      options.onToolDiff,
-      options.onElicitation,
-    )) {
-      output += delta;
-      yield delta;
+      let output = "";
+      try {
+        for await (const delta of host.streamPrompt(
+          prepared.sessionId,
+          prepared.text,
+          options.signal,
+          options.onToolDiff,
+          options.onElicitation,
+        )) {
+          yielded = true;
+          output += delta;
+          yield delta;
+        }
+      } catch (error) {
+        host.abandonSession();
+        throw error;
+      } finally {
+        host.noteOutput(output);
+      }
+      return;
+    } catch (error) {
+      const canRetry =
+        !yielded &&
+        attempt < ACP_RETRY_ATTEMPTS &&
+        !options.signal?.aborted &&
+        isRetryableAcpConnectionError(error);
+      if (canRetry) {
+        // Reset the broken host before retrying.
+        dropHost(config, options.cwd);
+        await waitAcpRetry(attempt);
+        continue;
+      }
+      if (isAcpQuotaOrLimitError(error)) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`${config.label} quota/limit reached: ${msg}`);
+      }
+      if (attempt >= ACP_RETRY_ATTEMPTS && isRetryableAcpConnectionError(error)) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`${config.label} ACP connection failed after ${ACP_RETRY_ATTEMPTS} attempts: ${msg}`);
+      }
+      throw error;
     }
-  } catch (error) {
-    host.abandonSession();
-    throw error;
-  } finally {
-    host.noteOutput(output);
   }
 }
 

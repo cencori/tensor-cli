@@ -56,6 +56,7 @@ const Menu = ({
     undoLastTurn,
     redoLastTurn,
     clearUndoHistory,
+    requestCompaction,
     effort,
     setEffort,
   } = useModels() as ModelContextValue;
@@ -151,6 +152,7 @@ const Menu = ({
                 refreshModels: refresh,
                 undoLastTurn,
                 redoLastTurn,
+                requestCompaction,
                 mutateSessionMessages: async (msg: MessageType, type?: string) => {
                   setSessionMessages((prev) => [...prev, msg]);
 
