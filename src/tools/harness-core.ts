@@ -83,6 +83,7 @@ export const VALID_TOOLS: ReadonlySet<string> = new Set([
   // Model-facing folded tools. The loop normalises these before execution.
   "bg",
   "ui",
+  "computer",
   "lsp_install",
   "write",
   "edit",

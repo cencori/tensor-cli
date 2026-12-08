@@ -117,22 +117,31 @@ export const ScrollablePicker = ({
         let didLogin = false;
 
         if (!existing.ok) {
-          toast?.show(`${label} is not signed in. Starting sign-in…`, "notification");
-          renderer.suspend();
-          let result: Awaited<ReturnType<typeof loginSubscription>>;
-          try {
-            result = await loginSubscription(provider, process.cwd());
-          } finally {
-            renderer.resume();
-            renderer.requestRender();
-          }
+          // Codex is ACP-only: never launch browser PKCE login from Tensor.
+          // Allow enabling the ACP provider; auth can be completed outside Tensor.
+          if (provider.trim().toUpperCase() === "CODEX") {
+            toast?.show(
+              "Codex added via ACP (no PKCE auto-login). If not signed in, use Codex CLI/ACP auth outside Tensor, then retry.",
+              "notification",
+            );
+          } else {
+            toast?.show(`${label} is not signed in. Starting sign-in…`, "notification");
+            renderer.suspend();
+            let result: Awaited<ReturnType<typeof loginSubscription>>;
+            try {
+              result = await loginSubscription(provider, process.cwd());
+            } finally {
+              renderer.resume();
+              renderer.requestRender();
+            }
 
-          if (!result.ok) {
-            toast?.show(result.error ?? `${label} sign-in failed`, "error");
-            setSelectedProvider(null);
-            return;
+            if (!result.ok) {
+              toast?.show(result.error ?? `${label} sign-in failed`, "error");
+              setSelectedProvider(null);
+              return;
+            }
+            didLogin = true;
           }
-          didLogin = true;
         }
 
         // The TUI always drives Antigravity through ACP, even if the environment

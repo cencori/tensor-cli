@@ -26,7 +26,8 @@ import {
 import { canCloseParentSession, canCreateChildSession, nextWaitingSessionId } from "./session-attention";
 import { useToast } from "./ToastProvider";
 import { setPermissionPendingListener } from "./PermissionProvider";
-import { killChildSessionProcess, registerSessionFanoutApi, setActiveFanoutSession } from "./session-fanout";
+import { killChildSessionProcess, registerSessionAppendApi, registerSessionFanoutApi, setActiveFanoutSession } from "./session-fanout";
+import { readSubagentChat, deleteSubagentChat } from "../tools/subagent-chat-store";
 
 export type SessionState =
   | "running"
@@ -75,6 +76,10 @@ export type SessionContextValue = {
   deleteSession: (id: string) => Promise<void>;
   /** Start a fresh empty session and return to the home screen. */
   newSession: () => Promise<void>;
+  /** Clear the active session transcript/context but keep the session/tab. */
+  clearCurrentSession: () => Promise<void>;
+  /** Append a message to a specific session (safe when user switched sessions). */
+  appendMessageToSession: (sessionId: string, message: MessageType) => Promise<void>;
   /** Delete a session and, if it was active, open the nearest remaining tab. */
   closeSession: (id: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -354,6 +359,10 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
   const messagesRef = useRef<MessageType[]>([]);
   const titleRef = useRef<string>("");
   const createdAtRef = useRef<number>(0);
+  const setTerminalTitle = useCallback((title?: string | null) => {
+    const t = (title ?? titleRef.current ?? "").trim() || "New session";
+    try { process.stdout.write(`\x1b]2;Tensor | ${t}\x07`); } catch {}
+  }, []);
   const activeModelRef = useRef(activeModel);
   activeModelRef.current = activeModel;
   // Read through a ref inside persist(): the debounced write must capture the
@@ -371,6 +380,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
   const emptySessionRef = useRef<string | null>(null);
   /** Prevent duplicate auto-title requests for the same session. */
   const titleRequestedSessionRef = useRef<string | null>(null);
+  /** /clear should wipe the active session but keep the same session id/tab. */
+  const intentionalClearRef = useRef(false);
 
   const togglePicker = useCallback(() => {
     setIsOpen((prev) => !prev);
@@ -563,6 +574,10 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
         }
       }
 
+      const liveSubagentChat = await readSubagentChat(id).catch(() => []);
+      const restoredMessages = (Array.isArray(liveSubagentChat) && liveSubagentChat.length > 0)
+        ? (liveSubagentChat as any)
+        : ((stored.messages && stored.messages.length > 0) ? stored.messages : []);
       if (!hasLiveState) {
         // Restore the counters and mode captured with this transcript before the
         // next turn can overwrite them. Legacy sessions without a snapshot reset
@@ -575,13 +590,14 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
         // activateSessionRuntime already triggered one hydration effect; consume
         // this second setSessionMessages as well.
         hydratingRef.current = true;
-        setSessionMessages(stored.messages);
+        setSessionMessages(restoredMessages);
       }
 
       currentSessionIdRef.current = id;
       titleRef.current = stored.title;
       createdAtRef.current = stored.createdAt;
-      messagesRef.current = hasLiveState ? (runtime?.messages ?? stored.messages) : stored.messages;
+      setTerminalTitle(stored.title);
+      messagesRef.current = hasLiveState ? (runtime?.messages ?? (restoredMessages as any)) : (restoredMessages as any);
       setCurrentSessionId(id);
       setFocusedSessionId(id);
       focusedSessionIdRef.current = id;
@@ -778,6 +794,7 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     setCurrentSessionId(id);
     setFocusedSessionId(id);
     focusedSessionIdRef.current = id;
+    setTerminalTitle("New session");
     setSessions((prev) =>
       capStoredSessions([{ id, title: "New session", createdAt, updatedAt: createdAt }, ...prev]),
     );
@@ -793,6 +810,57 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     restoreTokenSnapshot,
     setSessionMessages,
   ]);
+
+  const clearCurrentSession = useCallback(async () => {
+    const id = focusedSessionIdRef.current ?? currentSessionIdRef.current;
+    cancelPendingSave();
+    intentionalClearRef.current = true;
+    hydratingRef.current = false;
+    clearUndoHistory();
+    restoreTokenSnapshot(null);
+    restoreToolDiffs?.(null);
+    restoreCompactionMeta?.(null);
+    setSessionMessages([]);
+    if (id) {
+      emptySessionRef.current = id;
+      titleRef.current = "New session";
+      createdAtRef.current = createdAtRef.current || Date.now();
+      setTerminalTitle("New session");
+      setSessions((prev) =>
+        prev.map((session) =>
+          session.id === id
+            ? { ...session, title: "New session", updatedAt: Date.now(), tokenSnapshot: undefined }
+            : session,
+        ),
+      );
+      await persist(id, epochRef.current).catch(() => {});
+    }
+  }, [cancelPendingSave, clearUndoHistory, persist, restoreCompactionMeta, restoreTokenSnapshot, restoreToolDiffs, setSessionMessages]);
+
+  const appendMessageToSession = useCallback(async (sessionId: string, message: MessageType) => {
+    const focused = focusedSessionIdRef.current ?? currentSessionIdRef.current;
+    if (sessionId && sessionId === focused) {
+      setSessionMessages((prev) => [...prev, message]);
+      return;
+    }
+    if (!sessionId) return;
+    const runtime = getSessionRuntime?.(sessionId) as { messages?: MessageType[] } | undefined;
+    if (runtime && Array.isArray(runtime.messages)) {
+      runtime.messages = [...runtime.messages, message];
+    }
+    const write = async () => {
+      const store = await readStore();
+      const idx = store.findIndex((s) => s.id === sessionId);
+      if (idx < 0) return;
+      const existing = store[idx]!;
+      const next = { ...existing, messages: capStoredMessages([...(existing.messages ?? []), message]), updatedAt: Date.now() };
+      store[idx] = next;
+      await writeStore(capStoredSessions(store));
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, updatedAt: next.updatedAt } : s)));
+    };
+    writeChainRef.current = writeChainRef.current.then(write, write);
+    await writeChainRef.current;
+  }, [getSessionRuntime, setSessionMessages]);
 
   /**
    * Delete a session. When it was the active one, open the nearest remaining
@@ -894,6 +962,21 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
           void persist(id, epochRef.current);
           return;
         }
+        if (intentionalClearRef.current) {
+          intentionalClearRef.current = false;
+          // Keep the same session id/tab, but wipe persisted transcript.
+          emptySessionRef.current = id;
+          titleRef.current = "New session";
+          setSessions((prev) =>
+            prev.map((session) =>
+              session.id === id
+                ? { ...session, title: "New session", updatedAt: Date.now(), tokenSnapshot: undefined }
+                : session,
+            ),
+          );
+          void persist(id, epochRef.current);
+          return;
+        }
         // Don't detach the parent tab while viewing an empty child session.
         if (!viewingChild) {
           epochRef.current += 1;
@@ -931,6 +1014,7 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
             if (!generated) return;
             if (epoch !== epochRef.current || currentSessionIdRef.current !== id) return;
             titleRef.current = generated;
+            setTerminalTitle(generated);
             setSessions((prev) =>
               prev.map((session) =>
                 session.id === id ? { ...session, title: generated, updatedAt: Date.now() } : session,
@@ -1037,20 +1121,14 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       } catch {}
     }
     if (!isWaiting && wasWaiting) {
-      try { process.stdout.write(`\x1b]2;Tensor\x07`); } catch {}
+      setTerminalTitle(titleRef.current);
     }
   }, [refreshSessions]);
 
   const createChildSession = useCallback(async (input: { parentId: string; title: string; worktree: { path: string; branch: string }; modelId?: string }) => {
-    const store = await readStore();
-    const sessionsNow = store.map(toSession);
-    const depthCheck = canCreateChildSession(sessionsNow as any, input.parentId);
-    if (!depthCheck.ok) throw new Error(depthCheck.reason);
-    const worktreePath = path.resolve(input.worktree.path);
-    const conflict = store.find((s) => s.worktree?.path && path.resolve(s.worktree.path) === worktreePath && s.state !== "completed" && s.state !== "failed" && s.state !== "stopped");
-    if (conflict) throw new Error(`Worktree is already bound to session "${conflict.title}" (${conflict.id}).`);
     const id = crypto.randomUUID();
     const now = Date.now();
+    const worktreePath = path.resolve(input.worktree.path);
     const record: StoredSession = {
       id,
       title: input.title,
@@ -1062,14 +1140,25 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       state: "idle",
       ...(input.modelId ? { modelId: input.modelId } : {}),
     };
-    store.unshift(record);
-    await writeStore(capStoredSessions(store));
+    const write = async () => {
+      const store = await readStore();
+      const sessionsNow = store.map(toSession);
+      const depthCheck = canCreateChildSession(sessionsNow as any, input.parentId);
+      if (!depthCheck.ok) throw new Error(depthCheck.reason);
+      const conflict = store.find((s) => s.worktree?.path && path.resolve(s.worktree.path) === worktreePath && s.state !== "completed" && s.state !== "failed" && s.state !== "stopped");
+      if (conflict) throw new Error(`Worktree is already bound to session "${conflict.title}" (${conflict.id}).`);
+      if (!store.some((s) => s.id === id)) store.unshift(record);
+      await writeStore(capStoredSessions(store));
+    };
+    writeChainRef.current = writeChainRef.current.then(write, write);
+    await writeChainRef.current;
     await refreshSessions();
     ensureSessionRuntime(id);
     return toSession(record);
   }, [ensureSessionRuntime, refreshSessions]);
 
   const dismissSession = useCallback(async (id: string) => {
+    await deleteSubagentChat(id).catch(() => {});
     await closeSession(id);
   }, [closeSession]);
 
@@ -1139,6 +1228,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       backToParentSession,
       deleteSession,
       newSession,
+      clearCurrentSession,
+      appendMessageToSession,
       closeSession,
       refreshSessions,
       createChildSession,
@@ -1157,6 +1248,8 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       backToParentSession,
       deleteSession,
       newSession,
+      clearCurrentSession,
+      appendMessageToSession,
       closeSession,
       refreshSessions,
       createChildSession,
@@ -1165,6 +1258,11 @@ const SessionProvider = ({ children }: { children: React.ReactNode }) => {
       dismissSession,
     ],
   );
+
+  useEffect(() => {
+    registerSessionAppendApi(appendMessageToSession);
+    return () => registerSessionAppendApi(null);
+  }, [appendMessageToSession]);
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 };

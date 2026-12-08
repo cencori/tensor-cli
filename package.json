@@ -27,6 +27,7 @@
     "token-budget": "bun run scripts/token-budget.ts"
   },
   "dependencies": {
+    "@agentclientprotocol/codex-acp": "^2.13.0",
     "@agentclientprotocol/sdk": "^1.8.0",
     "@firecrawl/anydoc": "^0.2.4",
     "@google/genai": "^2.22.0",
@@ -36,6 +37,8 @@
     "@opentui/core": "^0.5.1",
     "@opentui/keymap": "^0.5.1",
     "@opentui/react": "^0.5.1",
+    "@trycua/computer": "^0.2.1",
+    "@trycua/core": "^0.1.6",
     "axios": "^1.20.0",
     "cencori": "^1.6.1",
     "clipboardy": "^5.3.2",

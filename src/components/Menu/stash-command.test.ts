@@ -50,6 +50,7 @@ function makeCtx(args: string, events: string[] = [], posted: string[] = []): Co
     newSession: async () => {},
     togglePicker: () => {},
     toggleUsagePicker: () => {},
+    togglePermissionViewer: () => {},
     toggleProviderPicker: () => {},
     toggleLspPicker: () => {},
     openLogin: () => {},

@@ -16,7 +16,7 @@ import SubAgentsProvider from "../providers/SubAgentsProvider";
 import ThemePickerProvider from "../providers/ThemePickerProvider";
 import ToastProvider from "../providers/ToastProvider";
 import UsageProvider from "../providers/UsageProvider";
-import { PermissionProvider, PermissionPrompt } from "../providers/PermissionProvider";
+import { PermissionProvider, PermissionPrompt, PermissionRulesViewer } from "../providers/PermissionProvider";
 
 const index = () => {
   return (
@@ -42,6 +42,7 @@ const index = () => {
                                       <Outlet />
                                     </box>
                                     <PermissionPrompt />
+                                    <PermissionRulesViewer />
                                   </box>
                                   <SessionSidebar />
                                 </box>

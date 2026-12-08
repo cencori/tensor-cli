@@ -18,7 +18,8 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type React from "react";
-import { getActiveFanoutSessionId, getActiveSessionIsChild, getSessionFanoutApi, isSessionFanoutEnabled, registerKillChildSession } from "../providers/session-fanout";
+import { getActiveFanoutSessionId, getActiveSessionIsChild, getSessionAppendApi, getSessionFanoutApi, isSessionFanoutEnabled, registerKillChildSession } from "../providers/session-fanout";
+import { appendSubagentChat, deleteSubagentChat, writeSubagentChat } from "./subagent-chat-store";
 import { contextBudget } from "../agent/context/budget";
 import { describeDrift, type PromptDrift } from "../agent/context/prompt-builder";
 import { compactHeavyContext } from "../agent/context/window";
@@ -265,21 +266,51 @@ function scoreAdHocModel(
 }
 
 /**
- * Turn "gemini"/"glm"/"deepseek" into a concrete model id from the user's
- * active catalogues, so an ad-hoc sub-agent is not sent a family word the
- * router cannot serve. A full model id is returned unchanged.
+ * Turn "gemini"/"glm"/"deepseek" (or natural phrases like "gemini 3.1 flash")
+ * into a concrete model id from the user's active catalogues, so an ad-hoc
+ * sub-agent is not sent a family word/phrase the router cannot serve.
+ * A concrete model id is returned unchanged when no family match is detected.
  *
  * When multiple matches exist, prefer non-Antigravity, direct-provider models so
  * "gemini" resolves to the user's Google API model rather than an Antigravity-routed variant.
  */
 async function resolveAdHocModelId(requested: string): Promise<string> {
-  const key = requested.trim().toLowerCase();
-  if (!ADHOC_MODEL_FAMILIES.has(key)) return requested;
+  const raw = requested.trim();
+  const key = raw.toLowerCase();
+  const family =
+    (ADHOC_MODEL_FAMILIES.has(key) ? key : null) ??
+    [...ADHOC_MODEL_FAMILIES].find((f) => new RegExp(`\\b${f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(key)) ??
+    null;
+  // Looks like a concrete provider/model id already; don't guess.
+  if (!family && /[\/]/.test(raw)) return raw;
+  if (!family) return raw;
   try {
     const models = await fetchAllProviderModels(activeProviderNames());
-    const matches = models.filter((model) => model.id.toLowerCase().includes(key));
+    const wanted = key.split(/[^a-z0-9.]+/).filter((t) => t.length >= 2 && t !== "model");
+    const matches = models.filter((model) => {
+      const id = model.id.toLowerCase();
+      if (!id.includes(family)) return false;
+      // If user gave extra hints (flash/3.1/pro/lite), prefer models containing them.
+      return true;
+    });
     if (matches.length === 0) return requested;
-    matches.sort((a, b) => scoreAdHocModel(b, key) - scoreAdHocModel(a, key));
+    matches.sort((a, b) => {
+      const score = (model: { id: string; provider?: string }) => {
+        let s = scoreAdHocModel(model, family);
+        const id = model.id.toLowerCase();
+        for (const token of wanted) {
+          if (token === family) continue;
+          if (id.includes(token)) s += 25;
+        }
+        // Penalize obvious mismatches when user asked for flash/lite/pro etc.
+        for (const token of wanted) {
+          if (token === family) continue;
+          if (!id.includes(token)) s -= 2;
+        }
+        return s;
+      };
+      return score(b) - score(a);
+    });
     return matches[0]?.id ?? requested;
   } catch {
     return requested;
@@ -634,7 +665,7 @@ export class HarnessOrchestrator {
   private turnActive =
     false; /** Hidden sub-agents: the array of running ones, completion detection and their output. */
   public readonly subagents = new SubAgentHost();
-  private readonly fanoutRunSessionIds = new Map<string, string>();
+  private readonly fanoutRunSessionIds = new Map<string, { childId: string; parentId: string; label: string }>();
   /** Cross-session handoff hooks, wired by ModelProvider. */
   public listOpenSessionsForAgent?: () => Array<{
     id: string;
@@ -725,17 +756,45 @@ export class HarnessOrchestrator {
     );
     this.totalUsedContext = countTokens(this.buildDecisionPrompt(false));
     this.subagents.onReport((run) => {
-      const sid = this.fanoutRunSessionIds.get(run.id);
-      if (!sid) return;
+      const entry = this.fanoutRunSessionIds.get(run.id);
+      if (!entry) return;
       const api = getSessionFanoutApi();
       if (!api) return;
       const st = run.status === "done" ? "completed" : run.status === "killed" ? "stopped" : run.status === "failed" ? "failed" : "idle";
-      void api.updateSessionState(sid, { state: st as any });
+      void api.updateSessionState(entry.childId, { state: st as any });
+      const append = getSessionAppendApi();
+      if (append) {
+        // Persist report into the child session transcript so opening it shows what happened.
+        const report = (run as any).report || (run as any).result || (run as any).output || "";
+        if (report) {
+          const reportMsg = { id: Date.now(), type: st === "failed" ? "error" : "bot", msg: String(report) } as any;
+          void append(entry.childId, reportMsg);
+          void appendSubagentChat(entry.childId, reportMsg).catch(() => {});
+        }
+        // Keep temp chat file until user dismisses the sub-agent (Alt+D).
+        if (!isSessionFanoutEnabled()) {
+          const msg = st === "completed"
+            ? `Finished ${entry.label}. Click to open sub-agent chat.`
+            : st === "stopped"
+              ? `Stopped ${entry.label}.`
+              : st === "failed"
+                ? `Failed ${entry.label}. Click to open sub-agent chat.`
+                : `Updated ${entry.label}.`;
+          void append(entry.parentId, {
+            id: Date.now() + 1,
+            type: "bot",
+            msg,
+            subagentSessionId: entry.childId,
+            subagentLabel: entry.label,
+            subagentState: st,
+          } as any);
+        }
+      }
       this.fanoutRunSessionIds.delete(run.id);
     });
     registerKillChildSession(async (sessionId) => {
-      for (const [runId, sid] of this.fanoutRunSessionIds.entries()) {
-        if (sid === sessionId) {
+      for (const [runId, entry] of this.fanoutRunSessionIds.entries()) {
+        if (entry.childId === sessionId) {
           await this.subagents.kill(runId).catch(() => {});
         }
       }
@@ -2565,13 +2624,10 @@ export class HarnessOrchestrator {
         `"invoke_agent" needs "agent" (a saved sub-agent) or "model" (an ad-hoc sub-agent). Available sub-agents: ${names}.`,
       );
     }
+    // Unknown named agent: allow ad-hoc spawn with generic persona (not bounded to /agents folder).
+    // If a model is specified, it's already handled as ad-hoc; if not, we still allow ad-hoc by name.
     if (agentName && !saved && !requestedModel) {
-      const names = savedAgents.map((a) => a.name).join(", ") || "none saved";
-      return refuse(
-        "unknown agent",
-        `No sub-agent named "${agentName}" (looked for agents/${agentName}.md). ` +
-          `Omit "agent" and set "model" to spawn an ad-hoc sub-agent on that model. Available sub-agents: ${names}.`,
-      );
+      // proceed as ad-hoc named sub-agent
     }
     // Child sessions/sub-agents must not spawn their own child sessions/sub-agents.
     if (getActiveSessionIsChild()) {
@@ -2580,16 +2636,11 @@ export class HarnessOrchestrator {
         `This is a child session/sub-agent. Child sessions cannot spawn child sessions or sub-agents. Do the work yourself with the normal tools.`,
       );
     }
-    // The tool is hidden unless the user asked for delegation, but a gateway
-    // can still emit it. Enforce the same rule at execution time so a model
-    // cannot turn an ordinary implementation task into fresh headless chats.
-    if (!detectInvokeIntent(ctx.userTask, savedAgents)) {
-      return refuse(
-        "delegation was not requested",
-        `Sub-agents are only available when the user explicitly asks for one (for example ` +
-          `"@reviewer", "use a sub-agent", or "spawn a gemini sub-agent"). Do this work yourself with the normal tools.`,
-      );
-    }
+    // If the model called invoke_agent, honor it. The old strict intent gate
+    // caused false negatives ("spawn a sub agent..." phrasing variants) and told
+    // the model to do the work itself, which defeats explicit delegation.
+    // Keep a lightweight signal for telemetry/debugging only.
+    const _delegationIntent = detectInvokeIntent(ctx.userTask, savedAgents);
     if (
       isRepeat(
         JSON.stringify({
@@ -2612,16 +2663,15 @@ export class HarnessOrchestrator {
       delta: `${inv.reasoning ? `${inv.reasoning}\n\n` : ""}${this.emitTool(call, agentLabel)}`,
     };
 
-    const fallbackModel = ctx.modelId;
-    const primaryModel = requestedModel || ctx.modelId;
-    const canFallback = !!requestedModel && requestedModel !== fallbackModel;
-
-    const startAgent = async (modelId: string, background: boolean) =>
-      this.subagents.start({
-        agent: agentName,
-        ...(adhoc ? { name: agentName || "adhoc", persona: ADHOC_PERSONA } : {}),
+    const startAgent = async (modelId: string, background: boolean, spec?: { agent?: string; task?: string | null; model?: string | null }) => {
+      const specAgent = (spec?.agent ?? agentName).trim();
+      const specSaved = specAgent ? savedAgents.some((a) => a.name === specAgent) : false;
+      const specAdhoc = !specSaved;
+      return this.subagents.start({
+        agent: specAgent,
+        ...(specAdhoc ? { name: specAgent || "adhoc", persona: ADHOC_PERSONA } : {}),
         userTask: ctx.userTask,
-        assignment: inv.task,
+        assignment: spec?.task ?? inv.task,
         // The parent's plan travels with the delegation: the child continues the
         // same plan instead of re-deriving one.
         parentPlan: inv.plan && inv.plan.length > 0 ? inv.plan : ctx.plan,
@@ -2635,6 +2685,77 @@ export class HarnessOrchestrator {
         noWeb: this.noWeb,
         background,
       });
+    };
+
+    let inferredCount = inv.count;
+    if (!inferredCount && (!inv.tasks || inv.tasks.length === 0)) {
+      const m = ctx.userTask.match(/\b(?:spawn|start|launch|run)\s+(\d{1,2})\s+(?:sub-?agents?|agents?)\b/i);
+      if (m) inferredCount = Math.max(1, Math.min(10, parseInt(m[1]!, 10)));
+    }
+    const multiSpecs = (inv.tasks && inv.tasks.length > 0)
+      ? inv.tasks.slice(0, 10)
+      : (inferredCount && inferredCount > 1)
+        ? Array.from({ length: Math.min(10, inferredCount) }, () => ({ agent: agentName, task: inv.task, model: requestedModel || rawRequestedModel || null }))
+        : null;
+    if (multiSpecs) {
+      let spawned = 0;
+      const errors: string[] = [];
+      for (let i = 0; i < multiSpecs.length; i++) {
+        const spec = multiSpecs[i] as any;
+        const specAgent = ((spec?.agent ?? agentName) || "").trim();
+        const specTask = spec?.task ?? inv.task;
+        const rawModel = (spec?.model?.trim?.() || requestedModel || rawRequestedModel || ctx.modelId) as string;
+        const model = rawModel ? await resolveAdHocModelId(rawModel) : ctx.modelId;
+        const started = await startAgent(model, true, { agent: specAgent, task: specTask, model });
+        if (!started.ok) { errors.push(`${specAgent || model}: ${started.error}`); continue; }
+        spawned++;
+        const handoffSummary = clipText(specTask ?? ctx.userTask, 1_200);
+        try {
+          const parentId = getActiveFanoutSessionId();
+          const fanoutApi = getSessionFanoutApi();
+          if (parentId && fanoutApi) {
+            const stamp = Date.now().toString(36) + i;
+            const created = await fanoutApi.createChildSession({ parentId, title: specAgent || `adhoc (${model})`, worktree: { path: `${this.localDir}#fanout-${stamp}`, branch: `fanout/${stamp}` }, modelId: model });
+            const fanoutSessionId = created?.id ?? null;
+            if (fanoutSessionId) {
+              this.fanoutRunSessionIds.set(started.run.id, { childId: fanoutSessionId, parentId, label: specAgent || `adhoc (${model})` });
+              await fanoutApi.updateSessionState(fanoutSessionId, { state: "running" });
+              const append = getSessionAppendApi();
+              if (append) {
+                const userMsg = { id: Date.now() + i, type: "user" as const, msg: specTask ?? ctx.userTask };
+                const startMsg = { id: Date.now() + i + 1, type: "bot" as const, msg: `Sub-agent **${specAgent || "adhoc"}** started (${model}).\n\nTask:\n${handoffSummary}` };
+                await append(fanoutSessionId, userMsg as any);
+                await append(fanoutSessionId, startMsg as any);
+                try { await appendSubagentChat(fanoutSessionId, userMsg as any); await appendSubagentChat(fanoutSessionId, startMsg as any); } catch {}
+                if (!isSessionFanoutEnabled()) {
+                  await append(parentId, { id: Date.now() + i + 2, type: "bot", msg: `Running ${specAgent || "adhoc"} (${model}).`, subagentSessionId: fanoutSessionId, subagentLabel: specAgent || "adhoc", subagentState: "running" } as any);
+                }
+              }
+              try {
+                const sid = fanoutSessionId; const runId = started.run.id; const taskMsg = specTask ?? ctx.userTask;
+                const timer = setInterval(() => { void (async () => {
+                  const snap = this.subagents.peek(runId, 200);
+                  if (!snap) { clearInterval(timer); return; }
+                  const msgs = [ { id: 1, type: "user", msg: taskMsg }, { id: 2, type: "bot", msg: `Sub-agent **${specAgent || "adhoc"}** (${snap.status}) (${model})\n\n${snap.output || "(starting...)"}` } ];
+                  await writeSubagentChat(sid, msgs as any).catch(() => {});
+                  if (snap.status !== "running") clearInterval(timer);
+                })(); }, 1000);
+              } catch {}
+            }
+          }
+        } catch {}
+        yield { delta: `\n**Handoff → sub-agent "${specAgent || "adhoc"}"** (${model})\n${handoffSummary}\n\n` };
+      }
+      const msg = `Spawned ${spawned}/${multiSpecs.length} sub-agent(s).${errors.length ? ` Errors: ${errors.join("; ")}` : ""}`;
+      this.settleToolCall(call, errors.length && !spawned ? "failed" : "ok", msg);
+      tell(msg);
+      return { ok: spawned > 0, stop: false };
+    }
+
+    const fallbackModel = ctx.modelId;
+    const primaryModel = requestedModel || ctx.modelId;
+    const canFallback = !!requestedModel && requestedModel !== fallbackModel;
+
 
     // If we may need to fallback to the current model on access failure, wait for
     // the first attempt so we can observe its result.
@@ -2704,7 +2825,7 @@ export class HarnessOrchestrator {
     const fanoutApi = getSessionFanoutApi();
     try {
       const parentId = getActiveFanoutSessionId();
-      if (parentId && fanoutApi && isSessionFanoutEnabled()) {
+      if (parentId && fanoutApi) {
         const stamp = Date.now().toString(36);
         const created = await fanoutApi.createChildSession({
           parentId,
@@ -2715,8 +2836,45 @@ export class HarnessOrchestrator {
         });
         fanoutSessionId = created?.id ?? null;
         if (fanoutSessionId) {
-          this.fanoutRunSessionIds.set(run.id, fanoutSessionId);
+          this.fanoutRunSessionIds.set(run.id, { childId: fanoutSessionId, parentId, label: agentLabel });
           await fanoutApi.updateSessionState(fanoutSessionId, { state: "running" });
+          // Live-mirror sub-agent output to .tensor/subagent-chats/<id>.json
+          try {
+            const sid = fanoutSessionId;
+            const runId = run.id;
+            const taskMsg = inv.task ?? ctx.userTask;
+            const timer = setInterval(() => {
+              void (async () => {
+                const snap = this.subagents.peek(runId, 200);
+                if (!snap) { clearInterval(timer); return; }
+                const msgs = [
+                  { id: 1, type: "user", msg: taskMsg },
+                  { id: 2, type: "bot", msg: `Sub-agent **${agentLabel}** (${snap.status})${handoffModel !== ctx.modelId ? ` (${handoffModel})` : ""}\n\n${snap.output || "(starting...)"}` },
+                ];
+                await writeSubagentChat(sid, msgs as any).catch(() => {});
+                if (snap.status !== "running") clearInterval(timer);
+              })();
+            }, 1000);
+          } catch {}
+          const append = getSessionAppendApi();
+          if (append) {
+            // Give the child session its own transcript so opening it isn't blank.
+            const userMsg = { id: Date.now(), type: "user" as const, msg: inv.task ?? ctx.userTask };
+            const startMsg = { id: Date.now() + 1, type: "bot" as const, msg: `Sub-agent **${agentLabel}** started${handoffModel !== ctx.modelId ? ` (${handoffModel})` : ""}.\n\nTask:\n${handoffSummary}` };
+            await append(fanoutSessionId, userMsg as any);
+            await append(fanoutSessionId, startMsg as any);
+            try { await appendSubagentChat(fanoutSessionId, userMsg as any); await appendSubagentChat(fanoutSessionId, startMsg as any); } catch {}
+            if (!isSessionFanoutEnabled()) {
+              await append(parentId, {
+                id: Date.now() + 2,
+                type: "bot",
+                msg: `Running ${agentLabel}${handoffModel !== ctx.modelId ? ` (${handoffModel})` : ""}.`,
+                subagentSessionId: fanoutSessionId,
+                subagentLabel: agentLabel,
+                subagentState: "running",
+              } as any);
+            }
+          }
         }
       }
     } catch {
@@ -2934,10 +3092,20 @@ export class HarnessOrchestrator {
     });
     const catalogText = catalogBlock ? `${catalogBlock}\n\n` : "";
     const agentsData = await agentsPromise;
+    const delegationIntent = detectInvokeIntent(taskDescription_, []);
+    if (delegationIntent) {
+      initialContextMessages.push({
+        role: "system",
+        content:
+          "DELEGATION REQUESTED: The user asked to spawn/delegate to sub-agent(s). " +
+          "You MUST use `invoke_agent` for the delegated work (use `count` for N same-model agents, or `tasks` for mixed/model-specific agents). " +
+          "Do NOT perform the delegated task yourself. After spawning, give a short confirmation and stop.",
+      });
+    }
     const rosterBlock =
       agentsData.length > 0
         ? `Available sub-agents (invoke_agent): ${agentsData.join(", ")}\n\n`
-        : detectInvokeIntent(taskDescription_, []) !== null
+        : delegationIntent !== null
           ? `No saved sub-agents. To delegate, call invoke_agent with "model" set to the requested model id (e.g. a Gemini, GLM or DeepSeek model) and omit "agent".\n\n`
           : "";
     const taskDescription =

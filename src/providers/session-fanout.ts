@@ -60,3 +60,11 @@ export function registerKillChildSession(fn: ((sessionId: string) => Promise<voi
 export async function killChildSessionProcess(sessionId: string) {
   for (const fn of [...killChildHandlers]) { try { await fn(sessionId); } catch {} }
 }
+
+let sessionAppendApi: ((sessionId: string, msg: any) => Promise<void>) | null = null;
+export function registerSessionAppendApi(api: ((sessionId: string, msg: any) => Promise<void>) | null): void {
+  sessionAppendApi = api;
+}
+export function getSessionAppendApi() {
+  return sessionAppendApi;
+}

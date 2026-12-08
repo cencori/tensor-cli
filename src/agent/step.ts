@@ -969,7 +969,8 @@ export function recoverMalformedToolCall(
   options: { toolNames?: readonly string[]; preferredName?: string | null } = {},
 ): { name: string; args: Record<string, unknown> } | null {
   const text = raw ?? "";
-  if (!text.trim()) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
   const names = [
     ...new Set(
       (options.toolNames && options.toolNames.length > 0
@@ -981,6 +982,39 @@ export function recoverMalformedToolCall(
     ),
   ];
   if (names.length === 0) return null;
+
+  // Bare JSON tool payload (model emitted args without {"tool":...} wrapper).
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const rec = obj as Record<string, unknown>;
+        const has = (k: string) => Object.prototype.hasOwnProperty.call(rec, k);
+        if (typeof rec.tool === "string" && rec.args && typeof rec.args === "object") {
+          const n = rec.tool.trim().toLowerCase();
+          if (names.includes(n)) return { name: n, args: rec.args as Record<string, unknown> };
+        }
+        const infer = (): { name: string; args: Record<string, unknown> } | null => {
+          if (names.includes("invoke_agent") && (has("agent") || has("task") || has("prompt")) && (has("task") || has("prompt") || has("description") || has("model"))) {
+            const args = { ...rec };
+            // normalize prompt->task for invoke_agent
+            if (!has("task") && typeof rec.prompt === "string") { (args as any).task = rec.prompt; delete (args as any).prompt; }
+            delete (args as any).description; // not part of invoke_agent tool schema
+            return { name: "invoke_agent", args };
+          }
+          if (names.includes("shell") && typeof rec.command === "string") return { name: "shell", args: rec };
+          if (names.includes("read") && typeof rec.path === "string" && !has("content") && !has("oldString") && !has("newString")) return { name: "read", args: rec };
+          if (names.includes("write") && typeof rec.path === "string" && typeof rec.content === "string") return { name: "write", args: rec };
+          if (names.includes("edit") && typeof rec.path === "string" && has("oldString") && has("newString")) return { name: "edit", args: rec };
+          return null;
+        };
+        const inferred = infer();
+        if (inferred) return inferred;
+      }
+    } catch {
+      // continue to text recovery
+    }
+  }
 
   const preferred = options.preferredName?.trim().toLowerCase();
   let name = preferred && names.includes(preferred) ? preferred : null;

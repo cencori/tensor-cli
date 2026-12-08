@@ -59,7 +59,7 @@ const INVOKE_VERB_RE =
  * still never exposes the tool.
  */
 const EXPLICIT_DELEGATION_RE =
-  /\b(?:sub-?agents?|delegate\s+(?:this|it|the\s+task|the\s+work)|hand\s+(?:it\s+)?(?:off|over))\b/i;
+  /\b(?:sub-?agents?|delegate\s+(?:this|it|the\s+task|the\s+work)|hand\s+(?:it\s+)?(?:off|over)|(?:spawn|launch|run|use|ask|start)\s+(?:another|one\s+more|a\s+new|new)\s+(?:sub-?agent|agent|one)?|(?:spawn|launch)\s+(?:another|one\s+more|a\s+new)\b)/i;
 /**
  * Model families a user may name when asking for an ad-hoc sub-agent
  * ("spawn a gemini sub-agent", "have deepseek write the tests"). A model name
@@ -95,6 +95,10 @@ export type InvokeDecision = {
   /** true: keep working and receive the report when it finishes. Default: wait for it. */
   background: boolean;
   reasoning: string;
+  /** Spawn N sub-agents for the same assignment/model (fan-out by count). */
+  count?: number;
+  /** Mixed fan-out specs. */
+  tasks?: Array<{ agent?: string | null; task?: string | null; model?: string | null }>;
 };
 
 /** One entry in the array of sub-agents. */
@@ -199,6 +203,15 @@ export function parseInvokeDecision(parsed: unknown): InvokeDecision | null {
     : typeof parsed.plan === "string"
       ? parsed.plan.split(/\n+/)
       : null;
+  const count = typeof (parsed as any).count === "number" && Number.isFinite((parsed as any).count)
+    ? Math.max(1, Math.min(20, Math.floor((parsed as any).count)))
+    : undefined;
+  const tasks = Array.isArray((parsed as any).tasks)
+    ? (parsed as any).tasks
+        .filter((t: any) => t && typeof t === "object")
+        .slice(0, 20)
+        .map((t: any) => ({ agent: str(t.agent), task: str(t.task) ?? str(t.content), model: str(t.model) ?? str(t.modelId) ?? str(t.model_id) }))
+    : undefined;
   return {
     tool: "invoke_agent",
     agent: str(parsed.agent) ?? str(parsed.target) ?? str(parsed.targetFile) ?? "",
@@ -213,6 +226,8 @@ export function parseInvokeDecision(parsed: unknown): InvokeDecision | null {
     model: str(parsed.model) ?? str(parsed.modelId) ?? str(parsed.model_id),
     background: parsed.background === true,
     reasoning: typeof parsed.reasoning === "string" ? parsed.reasoning : "",
+    ...(count ? { count } : {}),
+    ...(tasks && tasks.length > 0 ? { tasks } : {}),
   };
 }
 
@@ -225,6 +240,7 @@ export function invokeRulesMessage(agents: AgentInfo[]): ChatMessage {
       `SUB-AGENTS: you can hand work to a saved sub-agent or spawn an ad-hoc one on a specific model. ` +
       `It works on its own, out of the user's sight, in this same directory, and only its final report comes back to you.\n` +
       `To delegate, return {"tool":"invoke_agent","agent":"<name or null>","task":"<handoff brief>","model":"<optional model id>","reasoning":"..."}. ` +
+      `To fan out multiple sub-agents in one call, add "count":N (same task/model) or "tasks":[{"task":"...","model":"...","agent":null}, ...] for mixed assignments. ` +
       `For an ad-hoc sub-agent (no agents/*.md file), omit "agent" and set "model" (e.g. a Gemini, GLM or DeepSeek model id). ` +
       `Format "task" as a handoff brief with these sections: Objective; Requirements; Decisions; Work State (Completed, Active, Blocked); Next Move; Relevant Files; Important Context. ` +
       `Leave "task" null to pass the user's request through unchanged. Set "model" only when another model is clearly better suited; ` +
@@ -769,6 +785,15 @@ export class SubAgentHost {
     const run = this.runs.find((r) => r.id === id);
     if (run?.status === "running") await this.procs.kill(run.procId);
     this.sweep();
+  }
+
+  /** Live output snapshot for a sub-agent run (for transcript mirroring). */
+  peek(id: string, lines = 120): { status: SubAgentRun["status"]; output: string; agent: string } | null {
+    this.sweep();
+    const run = this.runs.find((r) => r.id === id);
+    if (!run) return null;
+    const proc = this.procs.peek(run.procId, lines);
+    return { status: run.status, output: proc?.output ?? run.report ?? "", agent: run.agent };
   }
 
   /** Kill running spawned sub-agent processes by saved agent name. */

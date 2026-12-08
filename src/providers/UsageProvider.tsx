@@ -12,6 +12,7 @@ import { useAuthStatus } from "../hooks/useAuthStatus";
 import {
   formatTokenCounts,
   getTokenUsageFile,
+  readGlobalTokenUsage,
   readTokenUsage,
   type TokenCounts,
   type TokenUsageStore,
@@ -29,8 +30,8 @@ export type UsageContextValue = {
   snapshot: BillingSnapshot | null;
   error: string | null;
   userEmail: string | null;
-  /** Lifetime / monthly / weekly / daily usage for this workspace folder. */
-  tokenUsage: TokenUsageStore | null;
+  /** Lifetime / monthly / weekly / daily usage across all Tensor workspaces. */
+  tokenUsage: (TokenUsageStore & { folders?: number }) | null;
   refresh: () => void;
 };
 
@@ -290,7 +291,7 @@ export const UsageModal = () => {
 
           <box flexDirection="column">
             <text attributes={TextAttributes.BOLD} fg={t.inkStrong}>
-              Your token usage
+              Token usage (all repos)
             </text>
             {tokenUsage ? (
               <box flexDirection="column">
@@ -320,14 +321,14 @@ export const UsageModal = () => {
                 />
               </box>
             ) : (
-              <text fg={t.inkMuted}>No usage recorded for this folder yet.</text>
+              <text fg={t.inkMuted}>No usage recorded across Tensor repos yet.</text>
             )}
           </box>
         </box>
 
         <box paddingX={1} border={["top"]} borderColor={t.line}>
           <text fg={t.inkFaint}>
-            <span fg={t.inkMuted}>/usage</span> — account, session, and token usage overview
+            <span fg={t.inkMuted}>/usage</span> — account, session, and overall token usage (all repos)
           </text>
         </box>
       </box>
@@ -373,9 +374,9 @@ export const UsageProvider = ({ children }: { children: React.ReactNode }) => {
 
   const loadTokenUsage = useCallback(async () => {
     try {
-      // Reading also rolls expired daily/weekly/monthly buckets over, so the
-      // panel always shows the current period.
-      setTokenUsage(await readTokenUsage());
+      // Global usage across all repos/workspaces where Tensor has been used.
+      // (Reading per-folder also rolls expired buckets over when written.)
+      setTokenUsage(await readGlobalTokenUsage());
     } catch {
       // Local accounting is best-effort; keep the last snapshot on failure.
     }

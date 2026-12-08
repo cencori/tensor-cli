@@ -5,10 +5,15 @@
  * (`@agentclientprotocol/codex-acp`). The adapter owns ChatGPT sign-in and
  * account refresh; Tensor never handles those credentials.
  *
+ * ACP-only by design: Tensor must not implement/direct OAuth PKCE for Codex.
+ * Sign-in is delegated to the Codex CLI/adapter flow to avoid account-ban risk.
+ *
  * The adapter ships a compatible `@openai/codex`, so Tensor does not require a
  * separate Codex install. A user-installed `codex` is preferred when present.
  */
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { AcpBackendConfig } from "../acp/backend";
 import {
   commandExists,
@@ -31,7 +36,12 @@ const CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp";
 /** The command Tensor launches for the Codex ACP server. */
 export function codexAcpCommand(): string {
   const override = process.env.TENSOR_CODEX_ACP_COMMAND?.trim();
-  return override || packageRunnerCommand(CODEX_ACP_PACKAGE);
+  if (override) return override;
+  // Prefer shipped/local binary so Tensor can run without npx cache issues.
+  const localBin = join(process.cwd(), "node_modules", ".bin", "codex-acp");
+  if (existsSync(localBin)) return localBin;
+  if (commandExists("codex-acp")) return "codex-acp";
+  return packageRunnerCommand(CODEX_ACP_PACKAGE);
 }
 
 /** True when the ACP command is resolvable. Does not start or authenticate it. */
@@ -100,20 +110,12 @@ export interface CodexLoginResult {
   error?: string;
 }
 
-/** Run the interactive Codex sign-in. The CLI owns the browser flow. */
-export async function runCodexLogin(cwd = process.cwd()): Promise<CodexLoginResult> {
-  const argv = codexLoginArgv();
-  const result = await runCommandInherit(argv, cwd);
-  if (result.error) {
-    return { ok: false, error: `Could not run \`${argv.join(" ")}\`: ${result.error}` };
-  }
-  if (result.code !== 0) {
-    return {
-      ok: false,
-      error:
-        `\`${argv.join(" ")}\` exited with code ${result.code ?? "unknown"}. ` +
-        `Run it in a regular terminal to complete sign-in, then retry /config.`,
-    };
-  }
-  return { ok: true };
+/** Codex sign-in is ACP/CLI-managed outside Tensor. Tensor must not launch PKCE browser login. */
+export async function runCodexLogin(_cwd = process.cwd()): Promise<CodexLoginResult> {
+  return {
+    ok: false,
+    error:
+      "Codex login is ACP-only in Tensor (no PKCE/browser OAuth auto-launch). " +
+      "Sign in using your Codex CLI/ACP setup outside Tensor, then retry.",
+  };
 }

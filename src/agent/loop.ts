@@ -452,10 +452,30 @@ const textToolResult = (name: string, text: string, label?: string): ChatMessage
  */
 function looksLikeUnparsedToolCall(text: string, toolNames: readonly string[]): boolean {
   const raw = text ?? "";
-  if (!raw.trim()) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
   if (hasPseudoToolCall(raw)) return true;
   const lower = raw.toLowerCase();
   const mentionsTool = toolNames.some((name) => lower.includes(name.toLowerCase()));
+
+  // Bare JSON object that looks like a tool payload (model emitted args without wrapper).
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const keys = Object.keys(obj as Record<string, unknown>);
+        const has = (k: string) => keys.includes(k);
+        const looksLikeInvoke = (has("agent") || has("model") || has("task") || has("prompt")) && (has("task") || has("prompt") || has("description"));
+        const looksLikeShell = has("command") && !has("tool");
+        const looksLikeFs = has("path") && (has("content") || has("oldString") || has("newString") || has("query") || keys.length === 1);
+        const looksLikeToolObj = has("tool") || has("name") || has("function") || has("tool_name");
+        if (looksLikeInvoke || looksLikeShell || looksLikeFs || looksLikeToolObj) return true;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   if (!mentionsTool) return false;
   return (
     /(?:"|')?\b(?:args?|arguments|input|parameters|params)\b(?:"|')?\s*[:=]\s*\{/i.test(raw) ||
@@ -911,21 +931,51 @@ export async function* runToolLoop(
       return "ok";
     }
 
-    if (tool.startsWith("bg_")) {
-      const bg = parseBgDecision({
-        tool,
-        cmd: d.cmd,
-        target: d.target,
-        reasoning: "",
-        need_more_steps: false,
-      });
-      if (!bg) {
-        pushResult(call.id, call.name, "Invalid background action.");
+    if (tool === "computer") {
+      const action = String((d as any).operation ?? (d as any).action ?? "open").trim().toLowerCase();
+      const target = String((d as any).target ?? (d as any).content ?? "").trim();
+      const rec = host.recordToolCall(callSeq, { tool: "computer", cmd: `${action} ${target}`.trim() });
+      yield { delta: host.emitTool(rec, "computer", `${action} ${target}`.trim()) };
+      try {
+        // Prefer configured CUA computer (cloud/local server) via @trycua/computer.
+        const apiKey = process.env.CUA_API_KEY || process.env.CUA_APIKEY;
+        const name = process.env.CUA_COMPUTER_NAME || process.env.CUA_SANDBOX || "default";
+        if (apiKey) {
+          const mod: any = await import("@trycua/computer");
+          const Computer = mod.Computer || mod.CloudComputer;
+          const computer = new Computer({ name, apiKey, osType: mod.OSType?.LINUX || "linux" });
+          if (typeof computer.run === "function") await computer.run();
+          if (action === "open") await computer.open(target);
+          else if (action === "run") await computer.runCommand?.(target);
+          else if (action === "type") await computer.typeText?.(target);
+          else if (action === "screenshot") { const b = await computer.screenshot?.(); host.settleToolCall(rec, "ok", "screenshot captured"); pushResult(call.id, call.name, b ? `Screenshot captured (${b.length} bytes)` : "Screenshot captured"); return "ok"; }
+          else await computer.runCommand?.(target || action);
+          host.settleToolCall(rec, "ok", `${action} ${target}`.trim());
+          pushResult(call.id, call.name, `Computer action completed: ${action} ${target}`.trim());
+          return "ok";
+        }
+
+        // Local fallback (Linux desktop): best-effort open/run.
+        if (action === "open" || action === "run") {
+          const t = target.toLowerCase();
+          const cmd = action === "run" ? target
+            : (t.includes("calculator") ? "gnome-calculator >/dev/null 2>&1 & disown || kcalc >/dev/null 2>&1 & disown || xcalc >/dev/null 2>&1 & disown || qalculate-gtk >/dev/null 2>&1 & disown || galculator >/dev/null 2>&1 & disown"
+            : t.startsWith("http") ? `xdg-open ${JSON.stringify(target)} >/dev/null 2>&1 & disown`
+            : `xdg-open ${JSON.stringify(target)} >/dev/null 2>&1 & disown || gio open ${JSON.stringify(target)} >/dev/null 2>&1 & disown || ${JSON.stringify(target)} >/dev/null 2>&1 & disown`);
+          const { exec } = await import("node:child_process");
+          await new Promise<void>((resolve, reject) => {
+            exec(cmd, { timeout: 15000, shell: "/bin/bash" }, (err) => err ? reject(err) : resolve());
+          });
+          host.settleToolCall(rec, "ok", `${action} ${target}`.trim());
+          pushResult(call.id, call.name, `Computer action completed locally: ${action} ${target}`.trim());
+          return "ok";
+        }
+        throw new Error("CUA_API_KEY not configured and no local fallback for this action. Set CUA_API_KEY/CUA_COMPUTER_NAME for CUA sandbox control.");
+      } catch (e: any) {
+        host.settleToolCall(rec, "failed", e?.message ?? String(e));
+        pushResult(call.id, call.name, `Computer tool error: ${e?.message ?? String(e)}`);
         return "ok";
       }
-      pushResult(call.id, call.name, "Background action submitted; output follows.");
-      const r = yield* host.runBgTool(ctx, state, callSeq, bg, isRepeat);
-      return r.stop ? "stop" : r.ok ? "ok" : "next-step";
     }
 
     const record = host.recordToolCall(callSeq, {

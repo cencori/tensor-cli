@@ -1,7 +1,8 @@
 import { useBindings } from "@opentui/keymap/react";
-import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "../hooks/useThemeMode";
-import type { PermissionRequest } from "../agent/policy/permissions";
+import type { PermissionRequest, PermissionRule } from "../agent/policy/permissions";
+import { clearPermissionRules, loadPermissionConfig, removePermissionRule } from "../agent/policy/permissions";
 
 export type PermissionPromptResult =
   | { decision: "allow_once" }
@@ -17,6 +18,12 @@ type Pending = {
 type PermissionContextValue = {
   requestPermission: (req: PermissionRequest) => Promise<PermissionPromptResult>;
   isOpen: boolean;
+  isViewerOpen: boolean;
+  togglePermissionViewer: () => void;
+  refreshPermissionRules: () => Promise<void>;
+  permissionRules: PermissionRule[];
+  removeRule: (rule: PermissionRule) => Promise<void>;
+  clearRules: () => Promise<void>;
 };
 
 type PendingListener = (pending: { summary: string } | null) => void;
@@ -93,9 +100,88 @@ export const PermissionPrompt = () => {
   );
 };
 
+
+export const PermissionRulesViewer = () => {
+  const ctx = usePermission() as any;
+  const t = useTheme();
+  const [selected, setSelected] = useState(0);
+  const rules: PermissionRule[] = ctx.permissionRules ?? [];
+  useEffect(() => { setSelected((i) => Math.min(i, Math.max(0, rules.length - 1))); }, [rules.length]);
+  useBindings(() => ({
+    priority: 6,
+    enabled: !!ctx.isViewerOpen,
+    commands: [
+      { name: "close", run: () => ctx.togglePermissionViewer() },
+      { name: "up", run: () => setSelected((i) => Math.max(0, i - 1)) },
+      { name: "down", run: () => setSelected((i) => Math.min(rules.length - 1, i + 1)) },
+      { name: "delete", run: () => { const r = rules[selected]; if (r) void ctx.removeRule(r); } },
+      { name: "clear", run: () => { void ctx.clearRules(); } },
+    ],
+    bindings: [
+      { key: "escape", cmd: "close" },
+      { key: "ctrl+x", cmd: "close" },
+      { key: "up", cmd: "up" },
+      { key: "down", cmd: "down" },
+      { key: "ctrl+d", cmd: "delete" },
+      { key: "ctrl+l", cmd: "clear" },
+    ],
+  }), [ctx.isViewerOpen, rules, selected, ctx.togglePermissionViewer, ctx.removeRule, ctx.clearRules]);
+
+  if (!ctx.isViewerOpen) return null;
+  return (
+    <box width="100%" paddingX={2} paddingBottom={1}>
+      <box border borderColor={t.line} backgroundColor={t.surface} flexDirection="column" width="100%">
+        <box flexDirection="row" justifyContent="space-between" paddingX={1}>
+          <text fg={t.inkMuted}>Permissions (.tensor/permissions.json)</text>
+          <text fg={t.inkFaint}>↑↓ select · Ctrl+D remove · Ctrl+L clear · Esc close</text>
+        </box>
+        <box flexDirection="column" paddingX={1} paddingY={1}>
+          {rules.length === 0 ? (
+            <text fg={t.inkFaint}>No saved workspace permission rules.</text>
+          ) : rules.map((r, i) => {
+            const sel = i === selected;
+            return (
+              <box key={`${r.action}-${r.match}-${i}`} flexDirection="row" backgroundColor={sel ? t.surfaceRaised : "transparent"} paddingX={1}>
+                <text fg={r.action === "allow" ? t.accentGreen : r.action === "deny" ? t.accentRed : t.inkMuted}>{r.action.padEnd(6)}</text>
+                <text fg={sel ? t.inkStrong : t.ink}>{r.match}</text>
+                {r.reason ? <text fg={t.inkFaint}>  {r.reason}</text> : null}
+              </box>
+            );
+          })}
+        </box>
+      </box>
+    </box>
+  );
+};
+
 export const PermissionProvider = ({ children }: { children: React.ReactNode }) => {
   const [pending, setPending] = useState<Pending | null>(null);
   const pendingRef = useRef<Pending | null>(null);
+  const [isViewerOpen, setIsViewerOpen] = useState(false);
+  const [permissionRules, setPermissionRules] = useState<PermissionRule[]>([]);
+
+  const refreshPermissionRules = useCallback(async () => {
+    const cfg = await loadPermissionConfig(process.cwd()).catch(() => null);
+    setPermissionRules(Array.isArray((cfg as any)?.rules) ? ((cfg as any).rules as PermissionRule[]) : []);
+  }, []);
+
+  const togglePermissionViewer = useCallback(() => {
+    setIsViewerOpen((v) => {
+      const next = !v;
+      if (next) void refreshPermissionRules();
+      return next;
+    });
+  }, [refreshPermissionRules]);
+
+  const removeRule = useCallback(async (rule: PermissionRule) => {
+    await removePermissionRule(process.cwd(), rule).catch(() => {});
+    await refreshPermissionRules();
+  }, [refreshPermissionRules]);
+
+  const clearRules = useCallback(async () => {
+    await clearPermissionRules(process.cwd()).catch(() => {});
+    await refreshPermissionRules();
+  }, [refreshPermissionRules]);
 
   const settle = useCallback((result: PermissionPromptResult) => {
     const p = pendingRef.current;
@@ -117,8 +203,8 @@ export const PermissionProvider = ({ children }: { children: React.ReactNode }) 
   }, []);
 
   const value = useMemo(
-    () => ({ requestPermission, isOpen: pending !== null, pending, settle }),
-    [requestPermission, pending, settle],
+    () => ({ requestPermission, isOpen: pending !== null, pending, settle, isViewerOpen, togglePermissionViewer, refreshPermissionRules, permissionRules, removeRule, clearRules }),
+    [requestPermission, pending, settle, isViewerOpen, togglePermissionViewer, refreshPermissionRules, permissionRules, removeRule, clearRules],
   );
 
   return <PermissionContext.Provider value={value as any}>{children}</PermissionContext.Provider>;

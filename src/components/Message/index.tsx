@@ -9,8 +9,25 @@ import { orchestrator } from "../../tools/harness-orchestrator";
 import { type InvestigationReport, parseSegments, type ToolEvent } from "../../tools/toolMarkers";
 import { describe, InlineDiff } from "../DiffView";
 import type { Attachment } from "../InputBar";
+import { useSessions } from "../../providers/SessionProvider";
 import { formatDuration } from "../utils";
 import { groupShellRuns } from "./shell-groups";
+
+function normalizeAssistantText(text: string): string {
+  const t = (text ?? "").trim();
+  if (!t.startsWith("{") || !t.endsWith("}")) return text;
+  try {
+    const obj = JSON.parse(t);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return text;
+    const msg = typeof (obj as any).message === "string" ? (obj as any).message.trim() : "";
+    const note = typeof (obj as any).note === "string" ? (obj as any).note.trim() : "";
+    // Only unwrap simple status envelopes; leave normal JSON/code alone.
+    if (msg && ("ok" in (obj as any) || "note" in (obj as any) || "status" in (obj as any))) {
+      return note && note !== msg ? `${msg}\n\n_${note}_` : msg;
+    }
+  } catch {}
+  return text;
+}
 
 export type MessageType = {
   msg: string;
@@ -25,6 +42,10 @@ export type MessageType = {
   hidden?: boolean;
   /** Visible in transcript but excluded from model context (e.g. compacted history). */
   excludeFromContext?: boolean;
+  /** Clickable sub-agent transcript card (fanout disabled / transcript mode). */
+  subagentSessionId?: string;
+  subagentLabel?: string;
+  subagentState?: "running" | "completed" | "failed" | "stopped";
 };
 
 /** Reports start collapsed; clicking the block toggles the full text. */
@@ -332,10 +353,11 @@ const NoteAside = ({
   />
 );
 
-const Index = ({ msg, type, attachments, hidden }: MessageType) => {
+const Index = ({ msg, type, attachments, hidden, subagentSessionId, subagentLabel, subagentState }: MessageType) => {
   if (hidden) return null;
   const { currentTheme: t } = useThemePicker();
   const { isMinimalist } = useMinimalist();
+  const { openChildSession } = useSessions();
   const syntaxStyle = useMemo(() => buildSyntaxStyle(t), [t]);
   // Minimalist mode lets the terminal paint behind the transcript; the palette is still slate.
   const canvas = isMinimalist ? "transparent" : t.canvas;
@@ -345,6 +367,28 @@ const Index = ({ msg, type, attachments, hidden }: MessageType) => {
   const segments = useMemo(() => (type === "bot" ? parseSegments(msg) : []), [msg, type]);
   // Runs of two or more shell calls render as one collapsible row.
   const units = useMemo(() => groupShellRuns(segments), [segments]);
+
+  if (subagentSessionId) {
+    const state = subagentState ?? "running";
+    const color = state === "completed" ? t.accentGreen : state === "failed" ? t.accentRed : state === "running" ? t.accentBlue : t.inkFaint;
+    const glyph = state === "completed" ? "✓" : state === "failed" ? "!" : state === "running" ? "●" : "•";
+    return (
+      <box width="100%" marginBottom={1}>
+        <box
+          backgroundColor={surface}
+          paddingX={2}
+          paddingY={1}
+          border
+          borderColor={t.line}
+          onMouseDown={() => { void openChildSession(subagentSessionId); }}
+        >
+          <text fg={t.inkMuted}><strong>Sub-agent</strong> <span fg={color}>{glyph}</span> <span fg={t.ink}>{subagentLabel ?? "sub-agent"}</span></text>
+          <text fg={t.inkFaint}>{msg || "Click to open sub-agent chat"}</text>
+          <text fg={t.inkFaint}><em>Click to open this sub-agent session</em></text>
+        </box>
+      </box>
+    );
+  }
 
   // A sub-agent's finished report, pushed by the host pump (not part of the model's answer).
   // Collapsed by default so a long report stays a quiet aside; click to expand.
@@ -388,7 +432,7 @@ const Index = ({ msg, type, attachments, hidden }: MessageType) => {
               <text fg={t.ink}>●</text>
               <box flexGrow={1}>
                 <markdown
-                  content={seg.text}
+                  content={normalizeAssistantText(seg.text)}
                   syntaxStyle={syntaxStyle}
                   conceal
                   flexGrow={1}

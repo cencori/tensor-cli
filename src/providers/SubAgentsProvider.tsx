@@ -104,14 +104,14 @@ export const AgentPicker = () => {
         width="100%"
       >
         <box flexDirection="row" justifyContent="space-between" paddingX={1}>
-          <text fg={t.inkMuted}>Agents</text>
+          <text fg={t.inkMuted}>Agent Skills</text>
           <text fg={t.inkFaint}>↑↓ navigate · Ctrl+Space select · Ctrl+D delete · Ctrl+X close</text>
         </box>
 
         <box flexDirection="column">
           {subAgents.length < 1 ? (
             <box paddingX={1}>
-              <text fg={t.inkFaint}>No sub-agents found.</text>
+              <text fg={t.inkFaint}>No agent skills found.</text>
             </box>
           ) : (
             subAgents.map((agent, index) => {
@@ -141,7 +141,7 @@ export const AgentPicker = () => {
 
         <box paddingX={1} border={["top"]} borderColor={t.line}>
           <text fg={t.inkFaint}>
-            <span fg={t.inkMuted}>/agents</span> — add by typing "[name] [description]" in input and Enter
+            <span fg={t.inkMuted}>/agents-skills</span> — add by typing "[name] [description]" in input and Enter
           </text>
         </box>
       </box>

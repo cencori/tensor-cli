@@ -1265,10 +1265,15 @@ export const ModelProvider = ({ children }: { children: React.ReactNode }) => {
     const elapsed = performance.now() - rt.turnStarted;
     if (Number.isFinite(elapsed) && elapsed > 0) rtSetWorkTimer(runtimeId!, elapsed);
     rt.respLoading = false;
-    setRespLoading(false);
+    rt.isGenerating = false;
+    if (activeRuntimeIdRef.current === runtimeId) {
+      isGeneratingRef.current = false;
+      setRespLoading(false);
+    }
     syncRunningSessionIds();
     void getSessionFanoutApi()?.updateSessionState(runtimeId!, { state: "stopped", pendingApproval: undefined as any });
-    toast?.show("Thinking Interrupted!", "notification!");
+    try { process.stdout.write("\x07"); } catch {}
+    toast?.show("Interrupted", "notification");
   }, [rtSetWorkTimer, syncRunningSessionIds, toast]);
 
   // Core turn runner — parameterized so both the normal path and retry can call it

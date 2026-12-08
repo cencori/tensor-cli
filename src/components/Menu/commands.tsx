@@ -60,6 +60,7 @@ export type CommandContext = {
   toggleUsagePicker: () => void;
   toggleProviderPicker: () => void;
   toggleLspPicker: () => void;
+  togglePermissionViewer: () => void;
   openLogin: (mode?: "signin" | "signup") => void;
   openHelp: () => void;
   isMinimalist: boolean;
@@ -75,17 +76,32 @@ export type CommandContext = {
   undoLastTurn: () => UndoCommandResult;
   redoLastTurn: () => UndoCommandResult;
   requestCompaction: () => { ok: boolean; message: string };
+  getActiveSessionId?: () => string | null;
+  appendMessageToSession?: (sessionId: string, message: MessageType) => Promise<void>;
 };
 
 /** Post a bot message for a command result and clear the prompt. */
 function postCommandResult(ctx: CommandContext, title: string, body: string): void {
   ctx.clearInputBar();
-  ctx.mutateSessionMessages({
+  const msg: MessageType = {
     type: "bot",
     msg: `${title}\n\n${body}`,
     model: ctx.activeModel?.id,
-    id: ctx.sessionMessages.length + 1,
-  });
+    id: Date.now(),
+  };
+  const originSessionId = (ctx as CommandContext & { __originSessionId?: string | null }).__originSessionId
+    ?? ctx.getActiveSessionId?.()
+    ?? null;
+  const activeSessionId = ctx.getActiveSessionId?.() ?? null;
+  if (originSessionId && activeSessionId && originSessionId !== activeSessionId && ctx.appendMessageToSession) {
+    void ctx.appendMessageToSession(originSessionId, msg);
+    return;
+  }
+  if (originSessionId && ctx.appendMessageToSession) {
+    void ctx.appendMessageToSession(originSessionId, msg);
+    return;
+  }
+  ctx.mutateSessionMessages(msg);
 }
 
 /**
@@ -98,11 +114,13 @@ function withMcpFeedback(
   action: (ctx: CommandContext) => Promise<void>,
 ): (ctx: CommandContext) => Promise<void> {
   return async (ctx) => {
+    const originSessionId = ctx.getActiveSessionId?.() ?? null;
+    const scopedCtx = { ...ctx, __originSessionId: originSessionId } as CommandContext & { __originSessionId?: string | null };
     ctx.clearInputBar();
     ctx.navig("/new-session", { replace: true });
     ctx.setThinking(true);
     try {
-      await action(ctx);
+      await action(scopedCtx);
     } finally {
       ctx.setThinking(false);
     }
@@ -807,10 +825,11 @@ const Commands: Command<CommandContext>[] = [
     },
   },
   {
-    title: "Agents",
-    value: "/agents",
-    description: "List and manage sub-agent to be invoked by tensor on future tasks when needed",
+    title: "Agent Skills",
+    value: "/agents-skills",
+    description: "List and manage reusable agent skill personas (formerly /agents)",
     category: "context",
+    aliases: ["/agents"],
     action: (ctx: CommandContext) => {
       ctx.toggleAgentPicker();
       ctx?.clearInputBar();
@@ -851,6 +870,16 @@ const Commands: Command<CommandContext>[] = [
     action: () => {},
   },
   */,
+  {
+    title: "Permissions",
+    value: "/permissions",
+    description: "View and manage saved terminal/command permission rules",
+    category: "tools",
+    action: (ctx: CommandContext) => {
+      ctx.togglePermissionViewer();
+      ctx?.clearInputBar();
+    },
+  },
   {
     title: "Themes",
     value: "/themes",

@@ -438,3 +438,30 @@ export async function savePermissionRule(localDir: string, rule: PermissionRule)
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(file, JSON.stringify({ ...config, rules }, null, 2) + "\n", "utf8");
 }
+
+export async function removePermissionRule(localDir: string, rule: PermissionRule): Promise<void> {
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const file = path.join(localDir, ".tensor", "permissions.json");
+  let config: PermissionConfig = { rules: [] };
+  try {
+    const raw = await fs.readFile(file, "utf8");
+    const parsed = ConfigSchema.safeParse(JSON.parse(raw));
+    if (parsed.success) config = parsed.data;
+  } catch {
+    return;
+  }
+  const rules = (Array.isArray(config.rules) ? config.rules : []).filter(
+    (r) => !(r.match === rule.match && r.action === rule.action),
+  );
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, JSON.stringify({ ...config, rules }, null, 2) + "\n", "utf8");
+}
+
+export async function clearPermissionRules(localDir: string): Promise<void> {
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const file = path.join(localDir, ".tensor", "permissions.json");
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, JSON.stringify({ rules: [] }, null, 2) + "\n", "utf8");
+}

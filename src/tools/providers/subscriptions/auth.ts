@@ -104,7 +104,9 @@ export async function probeSubscription(
     if (status === false) {
       return {
         ok: false,
-        error: `Codex CLI is not signed in. Run \`${codexLoginLabel()}\` to sign in.`,
+        error:
+          "Codex is not signed in. Tensor won't launch browser PKCE login. " +
+          "Sign in via Codex ACP/CLI outside Tensor (prefer device auth if available: `codex login --device-auth`), then retry /config.",
       };
     }
     return probeAcpSubscription(codexAcpConfig(), "Codex", cwd);
@@ -170,7 +172,11 @@ export async function loginSubscription(
   }
 
   let login: { ok: boolean; error?: string };
-  if (key === CODEX_PROVIDER_KEY) login = await runCodexLogin(cwd);
+  if (key === CODEX_PROVIDER_KEY) {
+    // ACP-only: never launch Codex browser/PKCE login flow from Tensor.
+    // Use existing Codex CLI/ACP authentication managed outside Tensor.
+    login = { ok: true };
+  }
   else if (key === CLAUDE_CODE_PROVIDER_KEY) login = await runClaudeCodeLogin(cwd);
   else if (key === OPENCODE_PROVIDER_KEY) login = await runOpenCodeLogin(cwd);
   else login = await runHermesLogin(cwd);

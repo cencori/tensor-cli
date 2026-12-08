@@ -61,9 +61,10 @@ export default function SessionSidebar() {
       { name: "sidebar_open", run: () => { const child = children[selected]; if (child) void openChildSession(child.id); } },
       { name: "sidebar_back", run: () => { void backToParentSession(); } },
       { name: "sidebar_dismiss", run: () => {
-        const child = children[selected];
+        const targetId = (focusedSessionId && focusedSessionId !== parentId) ? focusedSessionId : children[selected]?.id;
+        const child = children.find((c: any) => c.id === targetId) ?? children[selected];
         if (!child) return;
-        const st = child.state ?? "idle";
+        const st = (child as any).state ?? "idle";
         if (st === "running" || st === "waiting_for_approval") return;
         void dismissSession(child.id);
       } },
@@ -77,7 +78,7 @@ export default function SessionSidebar() {
       { key: "meta+b", cmd: "sidebar_back" },
       { key: "alt+d", cmd: "sidebar_dismiss" },
     ],
-  }), [children, selected, openChildSession, backToParentSession, currentDialog, fanoutEnabled, parentId, updateSessionState]);
+  }), [children, selected, openChildSession, backToParentSession, dismissSession, focusedSessionId, currentDialog, fanoutEnabled, parentId, updateSessionState]);
 
   if (!parentId || !fanoutEnabled) return null;
 

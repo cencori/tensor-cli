@@ -832,10 +832,11 @@ export class ModelGateway {
         break;
       }
       case "CODEX": {
+        const acpMessages = [...messages, { role: "system" as const, content: "TENSOR TOOL BRIDGE: If you need to spawn a sub-agent, output a JSON tool call: {\"tool\":\"invoke_agent\",\"agent\":null,\"model\":\"<model id or null>\",\"task\":\"...\",\"count\":1,\"reasoning\":\"...\"}. Tensor will execute it." }];
         yield* streamAcp(codexAcpConfig(), {
           cwd: this.host.localDir,
           modelId,
-          messages,
+          messages: acpMessages,
           reuseSession: reuseAcpSession,
           onToolDiff: this.host.recordToolDiff
             ? (id, diffs) => this.host.recordToolDiff!(id, diffs)
@@ -845,10 +846,11 @@ export class ModelGateway {
         break;
       }
       case "CLAUDE_CODE": {
+        const acpMessages = [...messages, { role: "system" as const, content: "TENSOR TOOL BRIDGE: If you need to spawn a sub-agent, output a JSON tool call: {\"tool\":\"invoke_agent\",\"agent\":null,\"model\":\"<model id or null>\",\"task\":\"...\",\"count\":1,\"reasoning\":\"...\"}. Tensor will execute it." }];
         yield* streamAcp(claudeCodeAcpConfig(), {
           cwd: this.host.localDir,
           modelId,
-          messages,
+          messages: acpMessages,
           reuseSession: reuseAcpSession,
           onToolDiff: this.host.recordToolDiff
             ? (id, diffs) => this.host.recordToolDiff!(id, diffs)
@@ -858,10 +860,11 @@ export class ModelGateway {
         break;
       }
       case "OPENCODE": {
+        const acpMessages = [...messages, { role: "system" as const, content: "TENSOR TOOL BRIDGE: If you need to spawn a sub-agent, output a JSON tool call: {\"tool\":\"invoke_agent\",\"agent\":null,\"model\":\"<model id or null>\",\"task\":\"...\",\"count\":1,\"reasoning\":\"...\"}. Tensor will execute it." }];
         yield* streamAcp(opencodeAcpConfig(), {
           cwd: this.host.localDir,
           modelId,
-          messages,
+          messages: acpMessages,
           reuseSession: reuseAcpSession,
           onToolDiff: this.host.recordToolDiff
             ? (id, diffs) => this.host.recordToolDiff!(id, diffs)
@@ -871,10 +874,11 @@ export class ModelGateway {
         break;
       }
       case "HERMES": {
+        const acpMessages = [...messages, { role: "system" as const, content: "TENSOR TOOL BRIDGE: If you need to spawn a sub-agent, output a JSON tool call: {\"tool\":\"invoke_agent\",\"agent\":null,\"model\":\"<model id or null>\",\"task\":\"...\",\"count\":1,\"reasoning\":\"...\"}. Tensor will execute it." }];
         yield* streamAcp(hermesAcpConfig(), {
           cwd: this.host.localDir,
           modelId,
-          messages,
+          messages: acpMessages,
           reuseSession: reuseAcpSession,
           onToolDiff: this.host.recordToolDiff
             ? (id, diffs) => this.host.recordToolDiff!(id, diffs)

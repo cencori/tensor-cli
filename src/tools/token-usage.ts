@@ -16,7 +16,7 @@
  * not running when the boundary passed.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -194,6 +194,45 @@ export const readTokenUsage = async (
     await writeStore(file, rolled);
   }
   return rolled;
+};
+
+/**
+ * Aggregate token usage across all workspace folders under ~/.tensor.
+ * This is used for global/monthly/lifetime usage reporting.
+ */
+export const readGlobalTokenUsage = async (
+  now: Date = new Date(),
+): Promise<TokenUsageStore & { folders: number }> => {
+  const root = TOKEN_ROOT();
+  let files: string[] = [];
+  try {
+    files = (await readdir(root, { withFileTypes: true }))
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(root, d.name, "tokens.json"));
+  } catch {
+    files = [];
+  }
+  const keys = periodKeys(now);
+  const total: TokenUsageStore & { folders: number } = {
+    lifetime: emptyCounts(),
+    monthly: { ...emptyCounts(), period: keys.monthly },
+    weekly: { ...emptyCounts(), period: keys.weekly },
+    daily: { ...emptyCounts(), period: keys.daily },
+    updatedAt: "",
+    folders: 0,
+  };
+  for (const file of files) {
+    const raw = await readRaw(file);
+    if (!raw) continue;
+    const rolled = applyRollover(normalizeStore(raw, now), now);
+    total.lifetime = addDelta(total.lifetime, rolled.lifetime);
+    total.monthly = { ...addDelta(total.monthly, rolled.monthly), period: keys.monthly };
+    total.weekly = { ...addDelta(total.weekly, rolled.weekly), period: keys.weekly };
+    total.daily = { ...addDelta(total.daily, rolled.daily), period: keys.daily };
+    if (!total.updatedAt || (rolled.updatedAt && rolled.updatedAt > total.updatedAt)) total.updatedAt = rolled.updatedAt;
+    total.folders++;
+  }
+  return total;
 };
 
 /** Writes are serialized so overlapping flushes cannot lose each other's delta. */

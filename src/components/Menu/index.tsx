@@ -16,6 +16,7 @@ import { useToast } from "../../providers/ToastProvider";
 import { useUsage } from "../../providers/UsageProvider";
 import { useHelp } from "../../providers/HelpProvider";
 import { useLogin } from "../../providers/LoginProvider";
+import { usePermission } from "../../providers/PermissionProvider";
 import type { Model } from "../../server/Models";
 import { orchestrator } from "../../tools/harness-orchestrator";
 import type { MessageType } from "../Message";
@@ -66,12 +67,13 @@ const Menu = ({
   const { isMinimalist, toggleMinimalist } = useMinimalist();
   const { togglePicker: toggleProviderPicker } = useModelProvider();
   const { togglePicker: toggleAgentPicker } = useAgentPicker();
-  const { togglePicker: toggleSessionPicker, newSession } = useSessions();
+  const { togglePicker: toggleSessionPicker, newSession, clearCurrentSession, appendMessageToSession, focusedSessionId, currentSessionId } = useSessions();
   const { togglePicker: toggleLspPicker } = useLsp();
 
   const { toggleUsage } = useUsage();
   const { open: openLogin } = useLogin();
   const { open: openHelp } = useHelp();
+  const { togglePermissionViewer } = usePermission() as any;
 
   useEffect(() => {
     setScrollBoxIndex(
@@ -106,10 +108,12 @@ const Menu = ({
         {
           name: "execute_command",
           run: () => {
-            const selectedCommand = filteredCommands.filter(
-              (cmd) => cmd.title === filteredCommands[scrollBoxIndex]?.title,
-            );
-            if (selectedCommand?.[0]) {
+            // Use the highlighted row directly. Re-filtering by title breaks
+            // when two commands share a title (e.g. Effort => /effort and /config).
+            const selectedCommand = filteredCommands[scrollBoxIndex]
+              ? [filteredCommands[scrollBoxIndex]]
+              : [];
+            if (selectedCommand[0]) {
               const inputText = (textareaInputRef.current?.plainText ?? "").trim();
               const selectedValue = selectedCommand[0].value;
               const args = inputText.toLowerCase().startsWith(selectedValue.toLowerCase())
@@ -132,6 +136,7 @@ const Menu = ({
                 newSession: newSession,
                 toggleProviderPicker: toggleProviderPicker,
                 toggleUsagePicker: toggleUsage,
+                togglePermissionViewer,
                 openLogin,
                 openHelp,
                 togglePicker: togglePicker,
@@ -142,8 +147,7 @@ const Menu = ({
                 models: fetchedModels,
                 navig: navig,
                 clearContext: () => {
-                  clearUndoHistory();
-                  setSessionMessages([]);
+                  void clearCurrentSession();
                 },
                 setThinking: (state: boolean) => {
                   setRespLoading(state);
@@ -153,39 +157,10 @@ const Menu = ({
                 undoLastTurn,
                 redoLastTurn,
                 requestCompaction,
-                mutateSessionMessages: async (msg: MessageType, type?: string) => {
+                getActiveSessionId: () => focusedSessionId ?? currentSessionId ?? null,
+                appendMessageToSession,
+                mutateSessionMessages: async (msg: MessageType, _type?: string) => {
                   setSessionMessages((prev) => [...prev, msg]);
-
-                  const botMessageId = sessionMessages.length;
-                  setSessionMessages((prev) => [
-                    ...prev,
-                    {
-                      model: activeModel?.name,
-                      type: "bot",
-                      msg: "",
-                      id: botMessageId,
-                    },
-                  ]);
-
-                  if (type === selectedCommand[0]?.value) {
-                    setRespLoading(true);
-                    const start = performance.now();
-                    try {
-                      for await (const chunk of orchestrator.createBasecodeMdFile(
-                        activeModel?.id as string,
-                      )) {
-                        setSessionMessages((prev) =>
-                          prev.map((m) =>
-                            m.id === botMessageId ? { ...m, msg: m.msg + chunk.delta } : m,
-                          ),
-                        );
-                      }
-                    } finally {
-                      const elapsed = performance.now() - start;
-                      setWorkTimer(elapsed);
-                      setRespLoading(false);
-                    }
-                  }
                 },
               });
             }

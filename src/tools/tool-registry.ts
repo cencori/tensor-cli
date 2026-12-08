@@ -350,6 +350,24 @@ export const DEFERRED_TOOLS: readonly ToolSchemaEntry[] = [
     ],
     planMode: true,
   },
+  {
+    name: "computer",
+    group: "computer",
+    core: false,
+    signature: "computer(action, target?, content?)",
+    purpose: "Control a CUA computer/sandbox (open apps, run commands, type, screenshot).",
+    fields: {
+      action: "open | run | type | screenshot | click | scroll | hotkey.",
+      target: "App/URL/path for open, command for run, coordinates/text target depending on action.",
+      content: "Optional extra text (e.g. text to type, hotkey).",
+    },
+    notes: [
+      "Uses @trycua/computer. Requires CUA environment configuration (cloud sandbox or local CUA computer server).",
+      "For local desktop control, run/configure a CUA computer server and set CUA_* env vars.",
+      "Be explicit and safe; do not perform destructive actions without user request.",
+    ],
+    planMode: false,
+  },
 ];
 
 export const ALL_TOOL_ENTRIES: readonly ToolSchemaEntry[] = [...CORE_TOOLS, ...DEFERRED_TOOLS];

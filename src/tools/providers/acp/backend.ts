@@ -840,8 +840,11 @@ class AcpHost {
     // can say *why* the adapter died instead of only "connection closed".
     await this.waitForProcessExit();
     const detail = error instanceof Error ? error.message : String(error);
+    const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : undefined;
+    const causeText = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
     const stderr = this.stderrTail.trim();
     const lines = [`${this.config.label} ACP ${action} failed: ${detail}`];
+    if (causeText && !detail.includes(causeText)) lines.push(`cause: ${causeText}`);
     if (this.spawnError && !detail.includes(this.spawnError)) {
       lines.push(`spawn: ${this.spawnError}`);
     }
@@ -1311,11 +1314,19 @@ export interface AcpCallOptions {
 
 const ACP_RETRY_ATTEMPTS = 3;
 
+const ACP_LIMIT_RE =
+  /quota|rate.?limit|usage[_ ](?:limit|exhausted|cap|reached)|credit|billing|payment|plan limit|insufficient|exceeded|too many requests|session (?:limit|exhausted|expired)|concurrency.?limit|capacity|no quota|out of (?:credits|quota)|hit (?:your|the|a) .*limit|limit (?:has been )?reached|spend limit|tokens? per|requests? per/i;
+
+const acpErrorText = (err: unknown): string => {
+  if (err instanceof Error) {
+    const parts = [err.message, String((err as Error & { cause?: unknown }).cause ?? "")];
+    return parts.filter(Boolean).join("\n");
+  }
+  return String(err);
+};
+
 const isAcpQuotaOrLimitError = (err: unknown): boolean => {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /quota|rate.?limit|usage (?:limit|exhausted)|credit|billing|payment|plan limit|insufficient|exceeded|too many requests|session (?:limit|exhausted|expired)|concurrency.?limit|capacity|no quota|out of (?:credits|quota)/i.test(
-    msg,
-  );
+  return ACP_LIMIT_RE.test(acpErrorText(err));
 };
 
 const isRetryableAcpConnectionError = (err: unknown): boolean => {
@@ -1414,16 +1425,29 @@ export async function* streamAcp(
         !yielded &&
         attempt < ACP_RETRY_ATTEMPTS &&
         !options.signal?.aborted &&
-        isRetryableAcpConnectionError(error);
+        !optionsSignalAborted(error);
       if (canRetry) {
-        // Reset the broken host before retrying.
+        // Reset the broken host before retrying (covers connection drops and
+        // transient ACP/internal adapter errors).
         dropHost(config, options.cwd);
         await waitAcpRetry(attempt);
         continue;
       }
       if (isAcpQuotaOrLimitError(error)) {
-        const msg = error instanceof Error ? error.message : String(error);
-        throw new Error(`${config.label} quota/limit reached: ${msg}`);
+        const msg = acpErrorText(error);
+        const clean = msg.replace(/\s+/g, " ").trim().slice(0, 280);
+        throw new Error(`${config.label} usage/quota limit reached. ${clean || "Please check your plan usage and try again later."}`);
+      }
+      // Codex/Claude ACP adapters sometimes surface usage/rate limits as generic
+      // internal prompt errors. Give a clear hint instead of leaking a raw stack.
+      const raw = acpErrorText(error).replace(/\s+/g, " ").trim();
+      const isPromptInternal =
+        /ACP (?:prompt|request) failed: Internal error/i.test(raw) ||
+        /RequestError: Internal error/i.test(raw);
+      if (isPromptInternal && (config.key === "CODEX" || config.key === "CLAUDE_CODE")) {
+        throw new Error(
+          `${config.label} request failed (likely usage/quota limit reached). Check your ${config.label} plan/usage limits, then retry. (${raw.slice(0, 180)})`,
+        );
       }
       if (attempt >= ACP_RETRY_ATTEMPTS && isRetryableAcpConnectionError(error)) {
         const msg = error instanceof Error ? error.message : String(error);
